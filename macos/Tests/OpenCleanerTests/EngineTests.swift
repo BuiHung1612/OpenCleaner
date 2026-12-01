@@ -2,28 +2,29 @@ import Foundation
 import Testing
 @testable import OpenCleaner
 
-@Test func engineAnswersThroughTheCABI() {
-    #expect(Engine.version?.isEmpty == false)
-    #expect(Engine.call(["op": "nope"]).ok.bool == false)
+@MainActor
+@Test func engineAnswersThroughTheCABI() async {
+    #expect((await Engine.version)?.isEmpty == false)
+    #expect(await Engine.ask(["op": "nope"]).ok.bool == false)
 }
 
-@Test func engineListsStartupItemsAndAnswersPermissions() {
-    #expect(Engine.call(["op": "startup_items"]).ok.bool)
+@Test func engineListsStartupItemsAndAnswersPermissions() async {
+    #expect(await Engine.ask(["op": "startup_items"]).ok.bool)
     // with or without Full Disk Access, an answer, never a crash
-    #expect(Engine.call(["op": "permissions"]).ok.bool)
-    #expect(Engine.call(["op": "disable_startup", "path": "/etc/hosts"]).ok.bool == false)
+    #expect(await Engine.ask(["op": "permissions"]).ok.bool)
+    #expect(await Engine.ask(["op": "disable_startup", "path": "/etc/hosts"]).ok.bool == false)
 }
 
-@Test func engineReadsProcessesAndRefusesToQuitTheWrongOne() {
-    let report = Engine.call(["op": "hogs"])
+@Test func engineReadsProcessesAndRefusesToQuitTheWrongOne() async {
+    let report = await Engine.ask(["op": "hogs"])
     #expect(report.ok.bool)
     #expect(report.machine.total_ram.double ?? 0 > 0)
     // this test process and its parents are never offered
     let mine = Double(ProcessInfo.processInfo.processIdentifier)
     #expect(!report.findings.array.contains { $0.pid.double == mine })
     // a pid with the wrong start time is refused, never signalled
-    #expect(Engine.call(["op": "quit_process", "pid": Int(mine), "started": 1]).ok.bool == false)
-    #expect(Engine.call(["op": "quit_process", "pid": 1, "started": 0, "force": true]).ok.bool == false)
+    #expect(await Engine.ask(["op": "quit_process", "pid": Int(mine), "started": 1]).ok.bool == false)
+    #expect(await Engine.ask(["op": "quit_process", "pid": 1, "started": 0, "force": true]).ok.bool == false)
 }
 
 @Test func engineJobStreamsEventsUntilDone() async throws {
@@ -55,28 +56,28 @@ import Testing
     for _ in 0..<200 where model.current?.event.string != "space" || model.isLive {
         try await Task.sleep(for: .milliseconds(20))
     }
-    let names = model.entries.compactMap(\.name.string)
+    let names = model.entries.map(\.name)
     #expect(names == ["big", "small", "c.txt"])
-    #expect((model.entries.first?.size.double ?? 0) >= 3_000_000)
-    let selectable = model.entries.filter { $0.selectable.bool }.count
+    #expect((model.entries.first?.size ?? 0) >= 3_000_000)
+    let selectable = model.entries.filter { $0.selectable }.count
     #expect(selectable == 3)
     #expect(!model.isLive)
 }
 
 @Test func engineReadsSystemStatus() async {
-    let first = Engine.call(["op": "status"])
+    let first = await Engine.ask(["op": "status"])
     #expect(first.ok.bool)
     #expect((first.memory.total.double ?? 0) > 0)
     #expect((first.cpu.cores.double ?? 0) > 0)
     #expect(!first.disks.array.isEmpty)
     // later readings compare against the previous one: no sampling pause
     let start = Date()
-    _ = Engine.call(["op": "status"])
+    _ = await Engine.ask(["op": "status"])
     #expect(Date().timeIntervalSince(start) < 0.2)
 }
 
-@Test func engineListsItsCleaningRules() {
-    let rules = Engine.call(["op": "rules"])
+@Test func engineListsItsCleaningRules() async {
+    let rules = await Engine.ask(["op": "rules"])
     #expect(rules.ok.bool)
     let ids = rules.groups.array.flatMap(\.rules.array).compactMap(\.id.string)
     #expect(ids.contains("user.caches"))
@@ -117,9 +118,9 @@ import Testing
 /// The scripts the engine hands over must survive AppleScript quoting (compiled, not run:
 /// no password prompt).
 @MainActor
-@Test func privilegedScriptsCompileAsAppleScript() throws {
-    let touchOn = try #require(Engine.call(["op": "touchid_script", "enable": true]).script.string)
-    let optimize = Engine.call(["op": "optimize", "tasks": ["dns", "memory"]]).admin_script.string ?? "true"
+@Test func privilegedScriptsCompileAsAppleScript() async throws {
+    let touchOn = try #require(await Engine.ask(["op": "touchid_script", "enable": true]).script.string)
+    let optimize = await Engine.ask(["op": "optimize", "tasks": ["dns", "memory"]]).admin_script.string ?? "true"
     for script in [touchOn, optimize, #"echo "quoted \ backslash" 'single'"#] {
         var error: NSDictionary?
         let compiled = NSAppleScript(source: Privileged.source(for: script))?.compileAndReturnError(&error) ?? false
@@ -146,7 +147,7 @@ import Testing
 }
 
 /// Read-only ops (the listing runs `docker system df` and `simctl list`, never a cleanup).
-@Test func historyHasMonthsAndDevtoolsAnswers() {
-    #expect(Engine.call(["op": "history"]).months.raw is [Any])
-    #expect(Engine.call(["op": "devtools"]).ok.bool)
+@Test func historyHasMonthsAndDevtoolsAnswers() async {
+    #expect(await Engine.ask(["op": "history"]).months.raw is [Any])
+    #expect(await Engine.ask(["op": "devtools"]).ok.bool)
 }

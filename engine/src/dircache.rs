@@ -435,6 +435,7 @@ pub fn load_in_background(dir: &Path, roots: Vec<PathBuf>) -> Arc<OnceLock<Arc<T
     let slot = Arc::new(OnceLock::new());
     let (dir, fill) = (dir.to_path_buf(), slot.clone());
     std::thread::spawn(move || {
+        crate::fs::walk::background();
         let table = Arc::new(read(&dir));
         let _ = fill.set(table.clone());
         #[cfg(target_os = "macos")]

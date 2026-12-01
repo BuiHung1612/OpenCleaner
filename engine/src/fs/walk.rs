@@ -47,10 +47,10 @@ pub trait Visitor: Sync {
 }
 
 /// Fast mode: scans take every core at normal priority. Off (the default), they leave a
-/// quarter of the cores free and run below interactive work, so the machine stays smooth.
+/// core or two free and run below interactive work, so the machine stays smooth.
 pub static FAST: AtomicBool = AtomicBool::new(false);
 
-/// Worker threads: one per core when fast, three per four cores otherwise. More threads
+/// Worker threads: leave two cores free (one on small machines) unless fast. More threads
 /// were no faster (the time goes to the kernel reading directories).
 pub fn default_threads() -> usize {
     if let Some(n) = std::env::var("OC_THREADS")
@@ -62,10 +62,16 @@ pub fn default_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    if FAST.load(Ordering::Relaxed) {
+    threads_for_cores(cores, FAST.load(Ordering::Relaxed))
+}
+
+fn threads_for_cores(cores: usize, fast: bool) -> usize {
+    if fast {
         cores.clamp(4, 64)
     } else {
-        (cores * 3 / 4).clamp(2, 48)
+        cores
+            .saturating_sub(if cores >= 4 { 2 } else { 1 })
+            .clamp(1, 48)
     }
 }
 
@@ -211,5 +217,18 @@ pub fn background() {
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads_for_cores;
+
+    #[test]
+    fn normal_scans_leave_room_even_on_small_machines() {
+        for (cores, workers) in [(1, 1), (2, 1), (3, 2), (4, 2), (8, 6), (16, 14), (128, 48)] {
+            assert_eq!(threads_for_cores(cores, false), workers);
+            assert_eq!(threads_for_cores(cores, true), cores.clamp(4, 64));
+        }
     }
 }

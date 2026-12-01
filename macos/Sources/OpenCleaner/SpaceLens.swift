@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import DiskArbitration
 import SwiftUI
+import os
 
 struct Volume: Identifiable {
     let url: URL
@@ -44,6 +45,45 @@ private func isDiskImage(_ url: URL, _ session: DASession?) -> Bool {
     return info[kDADiskDescriptionDeviceModelKey] as? String == "Disk Image"
 }
 
+/// Parsed once per snapshot, before publishing to the observable model.
+struct SpaceEntry: Sendable, Identifiable {
+    let path: String
+    let name: String
+    let size: Double
+    let isDir: Bool
+    let selectable: Bool
+    let cleanable: Bool
+    let scanStatus: String?
+    var id: String { path }
+
+    init(_ json: JSON) {
+        path = json.path.string ?? ""
+        name = json.displayName
+        size = json.size.double ?? 0
+        isDir = json.is_dir.bool
+        selectable = json.selectable.bool
+        cleanable = json.cleanable.bool
+        scanStatus = json.scan_status.string
+    }
+}
+
+struct SpaceSnapshot {
+    let json: JSON
+    let entries: [SpaceEntry]
+    let bubbles: [BubbleItem]
+
+    init(_ json: JSON, live: Bool) {
+        self.json = json
+        let all = json.entries.raw as? [Any] ?? []
+        entries = (live ? all.prefix(150) : all[...]).map { SpaceEntry(JSON($0)) }
+        bubbles = BubbleItem.from(entries)
+    }
+
+    static func prepare(_ json: JSON, live: Bool = false) async -> SpaceSnapshot {
+        await Task.detached(priority: .utility) { SpaceSnapshot(json, live: live) }.value
+    }
+}
+
 /// Lives as long as the window, so results and the sidebar badge survive switching modules.
 @MainActor @Observable
 final class SpaceLensModel {
@@ -63,25 +103,28 @@ final class SpaceLensModel {
     @ObservationIgnored private var active = true
     @ObservationIgnored private var job: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var navigationUntil: ContinuousClock.Instant?
     func refreshVolumes() async {
         let fresh = await Task.detached(priority: .userInitiated) { Volume.all() }.value
         volumes = fresh
         if let id = volume?.id { volume = fresh.first { $0.id == id } ?? volume }
     }
-    private var cache: [String: JSON] = [:]
+    private var cache: [String: SpaceSnapshot] = [:]
     private var scannedAt: [String: Date] = [:]
     /// Older results shown while a new scan verifies their sizes.
     private var stale: [String: Date] = [:]
     /// keys whose `cache` entry is a scan still in progress (sizes are still growing)
     private var live: Set<String> = []
 
-    var current: JSON? { stack.last.map { cache[$0 ?? ""] } ?? nil }
+    var current: JSON? { stack.last.map { cache[$0 ?? ""]?.json } ?? nil }
     /// When the shown results were really taken, if they are an older scan being refreshed.
     var staleDate: Date? { stack.last.map { stale[$0 ?? ""] } ?? nil }
     var isLive: Bool { stack.last.map { live.contains($0 ?? "") } ?? false }
-    var entries: [JSON] { current?.entries.array ?? [] }
+    // Cached arrays: reads during layout/hover do no parsing, sorting, or totaling.
+    var entries: [SpaceEntry] { stack.last.flatMap { cache[$0 ?? ""]?.entries } ?? [] }
+    var bubbles: [BubbleItem] { stack.last.flatMap { cache[$0 ?? ""]?.bubbles } ?? [] }
     var selectedSize: Double {
-        entries.filter { selection.contains($0.path.string ?? "") }.compactMap(\.size.double).reduce(0, +)
+        entries.filter { selection.contains($0.path) }.map(\.size).reduce(0, +)
     }
 
     func scan(_ v: Volume) {
@@ -109,7 +152,7 @@ final class SpaceLensModel {
     }
 
     func back() {
-        guard !removing, !stack.isEmpty else { return }
+        guard !removing, !stack.isEmpty, beginNavigation() else { return }
         cancelScan()
         stack.removeLast()
         selection = []
@@ -122,12 +165,26 @@ final class SpaceLensModel {
     }
 
     func startOver() {
-        guard !removing else { return }
+        guard !removing, beginNavigation() else { return }
         cancelScan()
         stack = []
         volume = nil
         selection = []
         Task { await refreshVolumes() }
+    }
+
+    func scanAgain() {
+        guard active, !removing, !stack.isEmpty, beginNavigation() else { return }
+        Task { await refreshVolumes() }
+        load(stack.last ?? nil, force: true)
+    }
+
+    private func beginNavigation() -> Bool {
+        let now = ContinuousClock.now
+        guard navigationUntil.map({ now >= $0 }) ?? true else { return false }
+        // Absorb a double click without locking navigation for the duration of a scan.
+        navigationUntil = now.advanced(by: .milliseconds(200))
+        return true
     }
 
     private func cancelScan() {
@@ -159,6 +216,7 @@ final class SpaceLensModel {
 
     func load(_ path: String?, force: Bool = false) {
         guard active, !removing else { return }
+        let interval = PerformanceTrace.signposter.beginInterval("SpaceLens.load", id: PerformanceTrace.signposter.makeSignpostID())
         let key = path ?? ""
         cancelScan()
         let token = generation
@@ -167,24 +225,30 @@ final class SpaceLensModel {
         stale[key] = cache[key] == nil ? nil : scannedAt[key]
         isLoading = true
         job = Task {
+            defer { PerformanceTrace.signposter.endInterval("SpaceLens.load", interval) }
             do {
                 // Both previous-session and in-memory results are previews, never proof of freshness.
                 if !force, cache[key] == nil {
                     let old = await ResultCache.read(Self.cacheKey(key))
                     guard generation == token, !Task.isCancelled else { return }
-                    if let old {
-                        cache[key] = old.json
+                    // Large disk caches wait for the bounded engine preview, then the full result.
+                    if let old, (old.json.entries.raw as? [Any])?.count ?? 0 <= 150 {
+                        let snapshot = await SpaceSnapshot.prepare(old.json)
+                        guard generation == token, !Task.isCancelled else { return }
+                        cache[key] = snapshot
                         scannedAt[key] = old.date
                         stale[key] = old.date
                     }
                 }
                 var result = JSON(nil)
                 let request: [String: Any] = key.isEmpty ? ["op": "space"] : ["op": "space", "path": key]
-                for await event in Engine.run(request) {
+                for await event in Engine.run(request, latestOnly: true) {
                     guard generation == token, !Task.isCancelled else { return }
                     switch event.event.string {
                     case "progress" where cache[key] == nil || live.contains(key):
-                        cache[key] = event
+                        let snapshot = await SpaceSnapshot.prepare(event, live: true)
+                        guard generation == token, !Task.isCancelled else { return }
+                        cache[key] = snapshot
                         live.insert(key)
                     case "space": result = event
                     case "error": throw EngineFailure(errorDescription: event.error.string)
@@ -194,8 +258,10 @@ final class SpaceLensModel {
                 guard generation == token, !Task.isCancelled else { return }
                 if let message = result.error.string { throw EngineFailure(errorDescription: message) }
                 guard result.raw != nil else { throw EngineFailure(errorDescription: String(localized: "The scan did not finish.")) }
-                cache[key] = result
-                selection.formIntersection(Set(result.entries.array.filter(\.selectable.bool).compactMap(\.path.string)))
+                let snapshot = await SpaceSnapshot.prepare(result)
+                guard generation == token, !Task.isCancelled else { return }
+                cache[key] = snapshot
+                selection.formIntersection(Set(snapshot.entries.filter(\.selectable).map(\.path)))
                 scannedAt[key] = Date()
                 stale[key] = nil
                 live.remove(key)
@@ -241,7 +307,7 @@ final class SpaceLensModel {
     /// Selected items go to the Trash (recoverable), never deleted outright.
     func removeSelected(moveToTrash: @escaping @Sendable (String) -> Bool = { SpaceLensModel.moveToTrash($0) }) async {
         guard !removing, !isLoading else { return }
-        let removable = Set(entries.filter(\.selectable.bool).compactMap(\.path.string))
+        let removable = Set(entries.filter(\.selectable).map(\.path))
         let paths = selection.intersection(removable).sorted()
         guard !paths.isEmpty else { return }
         cancelScan()
@@ -347,8 +413,7 @@ struct SpaceLensPage: View {
                 // oldest record (up to a day) can be too long to replay within the replay's
                 // 10 s budget, and the cache then falls back to stat-ing every folder.
                 Button {
-                    Task { await model.refreshVolumes() }
-                    model.load(model.stack.last ?? nil, force: true)
+                    model.scanAgain()
                 } label: {
                     Label(String(localized: "Scan Again"), systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
@@ -393,8 +458,8 @@ struct SpaceLensPage: View {
                 HStack(spacing: 24) {
                     list.frame(width: 420)
                     VStack(spacing: 10) {
-                        BubbleChart(entries: model.entries, hover: hover) { e in
-                            if e.is_dir.bool, let p = e.path.string { model.open(p) }
+                        BubbleChart(items: model.bubbles, hover: hover) { e in
+                            if e.isDir { model.open(e.path) }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         if current.scan_status.string == "partial" {
@@ -432,16 +497,17 @@ struct SpaceLensPage: View {
         ScrollView {
             LazyVStack(spacing: 4) {
                 // keyed by path: live scan events reorder and resize rows without replacing them
-                ForEach(model.entries, id: \.path.string) { e in
+                ForEach(model.entries) { e in
                     EntryRow(
                         entry: e,
-                        selected: model.selection.contains(e.path.string ?? ""),
+                        selected: model.selection.contains(e.path),
                         hover: hover,
                         toggle: {
-                            guard !model.removing, e.selectable.bool, let p = e.path.string else { return }
+                            guard !model.removing, e.selectable else { return }
+                            let p = e.path
                             if model.selection.contains(p) { model.selection.remove(p) } else { model.selection.insert(p) }
                         },
-                        open: { if e.is_dir.bool, let p = e.path.string { model.open(p) } }
+                        open: { if e.isDir { model.open(e.path) } }
                     )
                 }
             }
@@ -521,35 +587,35 @@ struct UsageBar: View {
 }
 
 struct EntryRow: View {
-    let entry: JSON
+    let entry: SpaceEntry
     let selected: Bool
     let hover: Hover
     let toggle: () -> Void
     let open: () -> Void
 
     var body: some View {
-        let path = entry.path.string ?? ""
-        let name = entry.displayName
+        let path = entry.path
+        let name = entry.name
         HStack(spacing: 12) {
             // overview rows (Home, Applications…) are summaries: never offered for removal
             Button(action: toggle) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.app(17))
             }
             .buttonStyle(.plain)
-            .opacity(entry.selectable.bool ? 1 : 0)
-            .disabled(!entry.selectable.bool)
+            .opacity(entry.selectable ? 1 : 0)
+            .disabled(!entry.selectable)
             Image(nsImage: fileIcon(path)).resizable().frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name).font(.app(14, weight: .medium)).lineLimit(1)
-                if entry.cleanable.bool {
+                if entry.cleanable {
                     Text("Safe to clean").font(.app(12)).foregroundStyle(Color.ok)
-                } else if entry.scan_status.string == "partial" {
+                } else if entry.scanStatus == "partial" {
                     Text("Partly measured").font(.app(12)).foregroundStyle(.dim)
                 }
             }
             Spacer()
-            Text(verbatim: bytes(entry.size.double)).font(.app(14)).monospacedDigit()
-            Image(systemName: "chevron.right").foregroundStyle(.dim).opacity(entry.is_dir.bool ? 1 : 0)
+            Text(verbatim: bytes(entry.size)).font(.app(14)).monospacedDigit()
+            Image(systemName: "chevron.right").foregroundStyle(.dim).opacity(entry.isDir ? 1 : 0)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(selected || hover.path == path ? 0.12 : 0)))
@@ -560,9 +626,9 @@ struct EntryRow: View {
         }
         // one VoiceOver element per row: "<name>, <size>", opened with the default action
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "\(name), \(bytes(entry.size.double))"))
-        .accessibilityValue(entry.selectable.bool ? (selected ? String(localized: "Selected") : String(localized: "Not selected")) : "")
-        .accessibilityAddTraits(entry.is_dir.bool ? .isButton : [])
+        .accessibilityLabel(Text(verbatim: "\(name), \(bytes(entry.size))"))
+        .accessibilityValue(entry.selectable ? (selected ? String(localized: "Selected") : String(localized: "Not selected")) : "")
+        .accessibilityAddTraits(entry.isDir ? .isButton : [])
         .accessibilityAction(.default, open)
         .accessibilityAction(named: String(localized: "Open"), open)
         .accessibilityAction(named: selected ? String(localized: "Deselect") : String(localized: "Select"), toggle)
@@ -583,22 +649,22 @@ extension JSON {
 // MARK: bubble map
 
 /// What the map draws: the folders that matter, plus one "Others" bubble for the long tail.
-struct BubbleItem: Identifiable {
+struct BubbleItem: Sendable, Identifiable {
     let id: String
     let name: String
     let size: Double
-    let entry: JSON?
+    let entry: SpaceEntry?
 
     /// Entries under 1.5% of the total would be specks; they stay in the list, merged here.
-    static func from(_ entries: [JSON]) -> [BubbleItem] {
-        let sized = entries.filter { ($0.size.double ?? 0) > 0 }.sorted { ($0.size.double ?? 0) > ($1.size.double ?? 0) }
-        let total = sized.compactMap(\.size.double).reduce(0, +)
+    static func from(_ entries: [SpaceEntry]) -> [BubbleItem] {
+        let sized = entries.filter { $0.size > 0 }.sorted { $0.size > $1.size }
+        let total = sized.map(\.size).reduce(0, +)
         guard total > 0 else { return [] }
-        let big = sized.prefix(14).filter { ($0.size.double ?? 0) >= total * 0.015 }
-        var items = big.enumerated().map { i, e in
-            BubbleItem(id: e.path.string ?? "\(i)", name: e.displayName, size: e.size.double ?? 0, entry: e)
+        let big = sized.prefix(14).filter { $0.size >= total * 0.015 }
+        var items = big.map { e in
+            BubbleItem(id: e.path, name: e.name, size: e.size, entry: e)
         }
-        let rest = total - big.compactMap(\.size.double).reduce(0, +)
+        let rest = total - big.map(\.size).reduce(0, +)
         if rest >= total * 0.015 {
             items.append(BubbleItem(id: "others", name: String(localized: "Others"), size: rest, entry: nil))
         }
@@ -607,9 +673,9 @@ struct BubbleItem: Identifiable {
 }
 
 struct BubbleChart: View {
-    let entries: [JSON]
+    let items: [BubbleItem]
     let hover: Hover
-    let open: (JSON) -> Void
+    let open: (SpaceEntry) -> Void
     @State private var appeared = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -618,6 +684,8 @@ struct BubbleChart: View {
     @MainActor private static var memo: (sizes: [Double], unit: [Bubble]) = ([], [])
 
     @MainActor static func layout(_ sizes: [Double], radius: CGFloat) -> [Bubble] {
+        let interval = PerformanceTrace.signposter.beginInterval("BubbleChart.layout", id: PerformanceTrace.signposter.makeSignpostID())
+        defer { PerformanceTrace.signposter.endInterval("BubbleChart.layout", interval) }
         if memo.sizes != sizes { memo = (sizes, pack(sizes, radius: 1)) }
         return memo.unit.map { Bubble(index: $0.index, center: CGPoint(x: $0.center.x * radius, y: $0.center.y * radius), r: $0.r * radius) }
     }
@@ -625,7 +693,6 @@ struct BubbleChart: View {
     private static let tints = ["#5EE6D0", "#4FC3F7", "#7C9CFF", "#B388FF", "#64B5F6"].map(Color.init(hex:))
 
     var body: some View {
-        let items = BubbleItem.from(entries)
         GeometryReader { g in
             let side = min(g.size.width, g.size.height)
             let bubbles = Self.layout(items.map(\.size), radius: side / 2 * 0.9)
@@ -659,7 +726,7 @@ private struct BubbleView: View {
     let tint: Color
     let hover: Hover
     let reduceMotion: Bool
-    let open: (JSON) -> Void
+    let open: (SpaceEntry) -> Void
 
     var body: some View {
         let isHovered = hover.path == item.id
@@ -683,7 +750,7 @@ private struct BubbleView: View {
 
     @ViewBuilder private var label: some View {
         let icon = Group {
-            if let path = item.entry?.path.string {
+            if let path = item.entry?.path {
                 Image(nsImage: fileIcon(path)).resizable()
             } else {
                 Image(systemName: "ellipsis.circle").resizable().foregroundStyle(.white.opacity(0.85))

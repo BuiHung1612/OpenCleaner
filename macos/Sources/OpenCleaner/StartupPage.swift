@@ -142,9 +142,8 @@ struct StartupPage: View {
     }
 
     private func refresh() async {
-        let (list, perms) = await Task.detached {
-            (Engine.call(["op": "startup_items"]), Engine.call(["op": "permissions"]))
-        }.value
+        let list = await Engine.ask(["op": "startup_items"])
+        let perms = await Engine.ask(["op": "permissions"])
         items = list.items.array
         turnedOff = list.turned_off.array
         permissions = perms
@@ -155,7 +154,7 @@ struct StartupPage: View {
 
     private func act(_ op: String, _ item: JSON) async {
         let request: [String: Any] = ["op": op, "path": item.path.string ?? "", "label": item.label.string ?? ""]
-        let reply = await Task.detached { Engine.call(request) }.value
+        let reply = await Engine.ask(request)
         message = reply.ok.bool ? nil : reply.error.string
         await refresh()
     }

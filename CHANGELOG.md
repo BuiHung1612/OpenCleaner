@@ -2,6 +2,13 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.16
+
+- macOS: Back and Scan Again in Space Lens no longer freeze while a scan runs. Scan progress is coalesced to the latest update, Space Lens rows and bubbles are parsed once off the main thread, and only the largest rows are drawn while a scan is still measuring.
+- Scans keep one or two cores free and run helper threads at utility priority unless Fast scans is on; progress updates carry only the largest entries, and the final result is still complete.
+- Rapid repeated presses of Back, Scan Again and Start Over are coalesced. Result caches are written without a second serialization, and large old caches are not drawn as a preview.
+- System Junk and file review scans keep only the newest progress update; the Picks app list is sorted once per change. Blocking engine calls run off the main thread, and Space Lens loads emit signposts for Instruments.
+
 ## 0.3.15
 
 - macOS: System Junk and file review lists now use one compact group-filter dropdown instead of horizontally scrolling chips. The button shows the current group; open it to choose a group or return to All groups.

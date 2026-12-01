@@ -47,7 +47,7 @@ import Testing
 }
 
 @Test func adminBatchResultsSurviveTheShellAndAppleScriptBoundary() async throws {
-    var script = try #require(Engine.call(["op": "optimize", "tasks": ["dns", "memory"]]).admin_script.string)
+    var script = try #require(await Engine.ask(["op": "optimize", "tasks": ["dns", "memory"]]).admin_script.string)
     let replacements = [
         "'/usr/bin/dscacheutil' '-flushcache'": "false",
         "'/usr/bin/killall' '-HUP' 'mDNSResponder'": "true",

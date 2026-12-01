@@ -173,7 +173,7 @@ struct OptimizePage: View {
         memoryNote = nil
         let ids = Array(selected)
         results = Dictionary(uniqueKeysWithValues: ids.map { ($0, String(localized: "The task did not report a result.")) })
-        let reply = await Task.detached { Engine.call(["op": "optimize", "tasks": ids]) }.value
+        let reply = await Engine.ask(["op": "optimize", "tasks": ids])
         guard reply.ok.bool else {
             for id in ids { results[id] = reply.error.string ?? String(localized: "The engine did not answer.") }
             running = false

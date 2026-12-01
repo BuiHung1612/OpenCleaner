@@ -3,7 +3,7 @@
 //! One parallel walk sizes every child at once (each queued directory is tagged with the
 //! child it belongs to), so the work spreads over all workers however uneven the
 //! children are, and partial sizes can be shown while it runs: about every 200 ms a
-//! `progress` listing carries each child's size so far, "scanning" until its whole
+//! `progress` listing carries the largest 200 children's sizes so far, "scanning" until its whole
 //! subtree is read, then "complete" (or "partial").
 //!
 //! Repeat scans of unchanged directories come from `dircache` (see there for what that
@@ -214,7 +214,7 @@ fn measure(
         .collect();
 
     let snapshot = |done: bool| {
-        let mut entries: Vec<Item> = parts
+        let entries: Vec<Item> = parts
             .iter()
             .enumerate()
             .map(|(i, p)| Item {
@@ -236,29 +236,18 @@ fn measure(
             })
             .filter(|item| !overview || item.size > 0)
             .collect();
-        sort(&mut entries);
-        let total_size = entries.iter().map(|e| e.size).sum();
-        let total_files = entries.iter().map(|e| e.files).sum();
-        let scan_status = if entries.iter().any(|e| e.scan_status == "partial") {
-            "partial"
-        } else if entries.iter().any(|e| e.scan_status == "scanning") {
-            "scanning"
-        } else {
-            "complete"
-        };
-        Listing {
-            path: path.clone(),
+        summarize(
+            path.clone(),
             overview,
             entries,
-            total_size,
-            total_files,
-            scan_status,
-            cancelled: cancel.load(Ordering::Relaxed),
-        }
+            cancel.load(Ordering::Relaxed),
+            done,
+        )
     };
 
     std::thread::scope(|scope| {
         let walker = scope.spawn(|| {
+            walk::background();
             walk::walk_tagged(
                 roots,
                 walk::default_threads(),
@@ -282,6 +271,69 @@ fn measure(
         dircache::store(dir, old, sizer.found.into_inner().unwrap());
     }
     listing
+}
+
+/// Totals and status always describe all children, even in a capped progress preview.
+fn summarize(
+    path: Option<PathBuf>,
+    overview: bool,
+    mut entries: Vec<Item>,
+    cancelled: bool,
+    done: bool,
+) -> Listing {
+    sort(&mut entries);
+    let total_size = entries.iter().map(|e| e.size).sum();
+    let total_files = entries.iter().map(|e| e.files).sum();
+    let scan_status = if entries.iter().any(|e| e.scan_status == "partial") {
+        "partial"
+    } else if entries.iter().any(|e| e.scan_status == "scanning") {
+        "scanning"
+    } else {
+        "complete"
+    };
+    if !done {
+        entries.truncate(200);
+    }
+    Listing {
+        path,
+        overview,
+        entries,
+        total_size,
+        total_files,
+        scan_status,
+        cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_caps_rows_but_keeps_full_totals_and_status() {
+        let entries: Vec<Item> = (0..250)
+            .map(|i| Item {
+                name: format!("{i:03}"),
+                path: PathBuf::from(format!("/{i}")),
+                size: i,
+                files: 1,
+                is_dir: true,
+                scan_status: if i == 0 { "partial" } else { "complete" },
+                selectable: true,
+            })
+            .collect();
+        let progress = summarize(None, false, entries.clone(), true, false);
+        assert_eq!(progress.entries.len(), 200);
+        assert_eq!(progress.entries.first().unwrap().size, 249);
+        assert_eq!(progress.entries.last().unwrap().size, 50);
+        assert_eq!(progress.total_size, (0..250).sum::<u64>());
+        assert_eq!(progress.total_files, 250);
+        assert_eq!(progress.scan_status, "partial");
+        assert!(progress.cancelled);
+        let final_listing = summarize(None, false, entries, false, true);
+        assert_eq!(final_listing.entries.len(), 250);
+        assert_eq!(progress.total_size, final_listing.total_size);
+    }
 }
 
 /// Largest first; equal sizes by name so the order is stable.

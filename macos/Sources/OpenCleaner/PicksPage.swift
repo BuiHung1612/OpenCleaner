@@ -69,7 +69,7 @@ final class PicksModel {
         error = nil
         job = Task {
             var found = JSON(nil)
-            for await event in Engine.run(request) {
+            for await event in Engine.run(request, latestOnly: true) {
                 switch event.event.string {
                 case "picks": found = event
                 case "error": error = event.error.string
@@ -104,7 +104,7 @@ final class PicksModel {
                 "parts": Dictionary(uniqueKeysWithValues: chosen.compactMap { key, kids in byPath[key].map { ("\($0)", kids) } }),
             ]
             var shown = Date.distantPast
-            for await event in Engine.run(request) {
+            for await event in Engine.run(request, latestOnly: true) {
                 switch event.event.string {
                 case "progress" where Date().timeIntervalSince(shown) >= JunkModel.progressInterval:
                     progress = event
@@ -480,10 +480,11 @@ struct PicksPage: View {
 final class AppsModel {
     private(set) var apps: [JSON]?
     private(set) var sizes: [Double] = []
-    /// `sizes` by app path, so sorting and lookups stay O(1) per app
-    private(set) var sizeByPath: [String: Double] = [:]
+    /// App indexes stay fixed while size updates arrive.
+    private var indexByPath: [String: Int] = [:]
+    private(set) var shown: [JSON] = []
     var chosen: Set<String> = []
-    var query = ""
+    var query = "" { didSet { if query != oldValue { updateShown() } } }
     let picks = PicksModel()
     @ObservationIgnored private var job: Task<Void, Never>?
 
@@ -504,29 +505,38 @@ final class AppsModel {
         job?.cancel()
         job = Task {
             for await event in Engine.run(["op": "apps"]) {
-                switch event.event.string {
-                case "apps":
-                    apps = event.apps.array
-                    sizes = Array(repeating: 0, count: apps?.count ?? 0)
-                    sizeByPath = [:]
-                case "sizes":
-                    sizes = event.sizes.array.compactMap(\.double)
-                    sizeByPath = Dictionary(zip((apps ?? []).map { $0.path.string ?? "" }, sizes), uniquingKeysWith: { a, _ in a })
-                default: break
-                }
+                receive(event)
             }
         }
     }
 
-    func size(of app: JSON) -> Double? {
-        sizeByPath[app.path.string ?? ""].flatMap { $0 > 0 ? $0 : nil }
+    func receive(_ event: JSON) {
+        switch event.event.string {
+        case "apps":
+            apps = event.apps.array
+            sizes = Array(repeating: 0, count: apps?.count ?? 0)
+            indexByPath = Dictionary((apps ?? []).enumerated().map { ($0.element.path.string ?? "", $0.offset) }, uniquingKeysWith: { a, _ in a })
+        case "sizes":
+            let fresh = event.sizes.array.compactMap(\.double)
+            guard fresh != sizes else { return }
+            sizes = fresh
+        default: return
+        }
+        updateShown()
     }
 
-    var shown: [JSON] {
+    func size(at path: String) -> Double? {
+        guard let index = indexByPath[path], sizes.indices.contains(index), sizes[index] > 0 else { return nil }
+        return sizes[index]
+    }
+
+    func size(of app: JSON) -> Double? { size(at: app.path.string ?? "") }
+
+    private func updateShown() {
         let all = apps ?? []
         let q = query.trimmingCharacters(in: .whitespaces)
         let list = q.isEmpty ? all : all.filter { ($0.name.string ?? "").localizedCaseInsensitiveContains(q) }
-        return list.sorted { (size(of: $0) ?? 0) > (size(of: $1) ?? 0) }
+        shown = list.sorted { (size(of: $0) ?? 0) > (size(of: $1) ?? 0) }
     }
 
     func review() {
@@ -670,7 +680,7 @@ struct UninstallerPage: View {
             if picks.phase == .review || picks.phase == .done {
                 Button(String(localized: "Start Over")) { model.startOver() }.buttonStyle(.pill)
             } else if picks.phase == .idle, !model.chosen.isEmpty {
-                let total = model.chosen.compactMap { model.sizeByPath[$0] }.reduce(0, +)
+                let total = model.chosen.compactMap { model.size(at: $0) }.reduce(0, +)
                 Text(verbatim: bytes(total)).font(.app(17, weight: .semibold)).monospacedDigit()
             }
         } center: {

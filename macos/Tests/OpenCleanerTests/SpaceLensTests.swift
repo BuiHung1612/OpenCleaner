@@ -22,7 +22,7 @@ private func finished(_ model: SpaceLensModel) async throws {
     try Data([1]).write(to: dir.appendingPathComponent("old"))
     model.open(dir.path)
     try await finished(model)
-    #expect(model.entries.map(\.name.string) == ["old"])
+    #expect(model.entries.map(\.name) == ["old"])
     model.selection = [dir.appendingPathComponent("old").path]
     model.pause()
     try fm.removeItem(at: dir.appendingPathComponent("old"))
@@ -31,7 +31,7 @@ private func finished(_ model: SpaceLensModel) async throws {
     // The old result stays visible, but it is explicitly marked as old until remeasured.
     #expect(model.staleDate != nil)
     try await finished(model)
-    #expect(model.entries.map(\.name.string) == ["new"])
+    #expect(model.entries.map(\.name) == ["new"])
     #expect(model.selection.isEmpty)
     #expect(model.staleDate == nil && !model.isLive)
 }
@@ -59,7 +59,7 @@ private func finished(_ model: SpaceLensModel) async throws {
     await model.resume()
     model.open(b.path)
     try await finished(model)
-    #expect(model.entries.map(\.name.string) == ["last"])
+    #expect(model.entries.map(\.name) == ["last"])
     #expect(model.stack.last! == b.path)
 }
 
@@ -77,7 +77,7 @@ private func finished(_ model: SpaceLensModel) async throws {
     }
     model.open(dir.path)
     try await finished(model)
-    model.selection = Set(model.entries.compactMap(\.path.string))
+    model.selection = Set(model.entries.map(\.path))
     let began = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     let operation = Task {
         await model.removeSelected { path in
@@ -103,4 +103,97 @@ private func finished(_ model: SpaceLensModel) async throws {
     #expect(!model.removing && !model.isLoading)
     #expect(model.trashProcessed == 2 && model.trashed == 1)
     #expect(model.trashError?.contains("b") == true)
+}
+
+@Test func spaceSnapshotsParseOnceAndKeepLiveRowsBounded() async {
+    let json = JSON(["entries": (0..<200).map { i in
+        ["path": "/folder/\(i)", "name": "file\(i)", "size": 200 - i,
+         "is_dir": true, "selectable": true, "cleanable": i == 0,
+         "scan_status": "partial"] as [String: Any]
+    }])
+    let live = await SpaceSnapshot.prepare(json, live: true)
+    let done = await SpaceSnapshot.prepare(json)
+    #expect(live.entries.count == 150)
+    #expect(done.entries.count == 200)
+    let first = done.entries[0]
+    #expect(first.path == "/folder/0" && first.name == "file0" && first.size == 200)
+    #expect(first.isDir && first.selectable && first.cleanable && first.scanStatus == "partial")
+    #expect(done.bubbles.count == 1 && done.bubbles[0].entry == nil)
+    #expect(done.bubbles[0].size == 20_100)
+    #expect(SpaceSnapshot(JSON(nil), live: false).entries.isEmpty)
+}
+
+@MainActor
+@Test func spaceLensSkipsLargeDiskPreviewButPublishesEveryFinalRow() async throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("oc-large-preview-\(UUID().uuidString)")
+    let args = ["space", dir.path]
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let model = SpaceLensModel()
+    defer {
+        model.pause()
+        try? fm.removeItem(at: dir)
+        try? fm.removeItem(at: ResultCache.url(args))
+    }
+    for i in 0..<160 { try Data([1]).write(to: dir.appendingPathComponent("file-\(i)")) }
+    let old = ["entries": Array(repeating: ["name": "old", "path": "/old"], count: 151)]
+    try ResultCache.save(JSONSerialization.data(withJSONObject: old), for: args)
+    model.open(dir.path)
+    for _ in 0..<300 where model.isLoading {
+        #expect(model.staleDate == nil)
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(!model.isLoading && model.error == nil)
+    #expect(model.entries.count == 160)
+    #expect(model.entries.allSatisfy { $0.name.hasPrefix("file-") })
+}
+
+@MainActor
+@Test func spaceLensCoalescesRapidNavigationButAcceptsTheNextPress() async throws {
+    let model = SpaceLensModel()
+    defer { model.pause() }
+    // Pausing keeps this navigation check independent of filesystem scans.
+    model.pause()
+    model.stack = ["/first", "/second", "/third"]
+    model.back()
+    model.back()
+    model.startOver()
+    #expect(model.stack.count == 2 && model.stack.last! == "/second")
+    try await Task.sleep(for: .milliseconds(250))
+    model.back()
+    #expect(model.stack.count == 1 && model.stack.last! == "/first")
+    try await Task.sleep(for: .milliseconds(250))
+    model.startOver()
+    #expect(model.stack.isEmpty && model.volume == nil)
+    model.selection = ["preserved-on-ignored-press"]
+    model.startOver()
+    #expect(model.selection == ["preserved-on-ignored-press"])
+}
+
+@MainActor
+@Test func spaceLensCoalescesScanAgainWithoutLockingUntilScanCompletion() async throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("oc-repeat-\(UUID().uuidString)")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let model = SpaceLensModel()
+    defer {
+        model.pause()
+        try? fm.removeItem(at: dir)
+        try? fm.removeItem(at: ResultCache.url(["space", dir.path]))
+    }
+    model.open(dir.path)
+    try await finished(model)
+    model.scanAgain()
+    #expect(model.isLoading)
+    model.error = "preserved-on-ignored-press"
+    model.scanAgain()
+    model.back()
+    model.startOver()
+    #expect(model.error == "preserved-on-ignored-press" && model.stack.count == 1)
+    model.error = nil
+    try await finished(model)
+    try await Task.sleep(for: .milliseconds(250))
+    model.scanAgain()
+    #expect(model.isLoading)
+    try await finished(model)
 }

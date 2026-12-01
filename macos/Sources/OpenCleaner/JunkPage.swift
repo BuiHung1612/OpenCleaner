@@ -141,7 +141,7 @@ final class JunkModel {
         job = Task {
             var final = JSON(nil)
             var shown = Date.distantPast
-            for await event in Engine.run(["op": "scan", "list": true]) {
+            for await event in Engine.run(["op": "scan", "list": true], latestOnly: true) {
                 switch event.event.string {
                 case "progress" where Date().timeIntervalSince(shown) >= Self.progressInterval:
                     plan = event
@@ -185,7 +185,7 @@ final class JunkModel {
                 "parts": parts.request(chosen),
             ]
             var shown = Date.distantPast
-            for await event in Engine.run(request) {
+            for await event in Engine.run(request, latestOnly: true) {
                 switch event.event.string {
                 case "progress" where Date().timeIntervalSince(shown) >= Self.progressInterval:
                     cleanProgress = event

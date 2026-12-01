@@ -596,7 +596,7 @@ private struct CleaningSettings: View {
         Form {
             Section {
                 Toggle(String(localized: "Faster scans"), isOn: $fastScans)
-                    .onChange(of: fastScans) { Engine.setFast(fastScans) }
+                    .onChange(of: fastScans) { _, fast in Task { await Engine.setFast(fast) } }
             } footer: {
                 Note("Off (recommended): scans and removals give way to your other apps, so the Mac stays smooth. On: they take every CPU core to finish sooner, and other apps may lag or freeze until they are done.")
             }

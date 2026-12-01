@@ -7,8 +7,9 @@ import Foundation
 enum Engine {
     nonisolated(unsafe) private static let handle = oc_engine_new(nil)
 
-    /// A quick request, answered at once.
-    static func call(_ request: [String: Any]) -> JSON {
+    /// Synchronous FFI; only the background request bridge may call this.
+    private static func call(_ request: [String: Any]) -> JSON {
+        assert(!Thread.isMainThread, "Use Engine.ask from UI code")
         guard let data = try? JSONSerialization.data(withJSONObject: request),
               let text = String(data: data, encoding: .utf8),
               let reply = oc_call(handle, text) else { return JSON(nil) }
@@ -16,22 +17,30 @@ enum Engine {
         return JSON(data: Data(bytes: reply, count: strlen(reply)))
     }
 
-    static var version: String? { call(["op": "version"]).version.string }
+    static var version: String? {
+        get async { await ask(["op": "version"]).version.string }
+    }
 
-    /// `call` off the main thread, for views: some requests read the disk or spawn tools.
+    /// Blocking FFI uses a dispatch worker so it cannot stall the UI or cooperative task pool.
     static func ask(_ request: [String: Any]) async -> JSON {
         nonisolated(unsafe) let request = request
-        return await Task.detached(priority: .userInitiated) { call(request) }.value
+        return await withCheckedContinuation { reply in
+            DispatchQueue.global(qos: .userInitiated).async {
+                reply.resume(returning: call(request))
+            }
+        }
     }
 
     /// Settings key: scans take every core at normal priority instead of making room.
     static let fastKey = "fastScans"
-    static func setFast(_ fast: Bool) { _ = call(["op": "priority", "fast": fast]) }
+    static func setFast(_ fast: Bool) async { _ = await ask(["op": "priority", "fast": fast]) }
 
     /// A long request as a job: every event until "done". Ending the stream early (the
     /// consumer stops or its task is cancelled) cancels the job.
-    static func run(_ request: [String: Any]) -> AsyncStream<JSON> {
-        AsyncStream { continuation in
+    /// `latestOnly`: a consumer slower than the engine sees only the newest event, so a busy
+    /// UI never works through a backlog of stale progress (the last event is still delivered).
+    static func run(_ request: [String: Any], latestOnly: Bool = false) -> AsyncStream<JSON> {
+        AsyncStream(bufferingPolicy: latestOnly ? .bufferingNewest(1) : .unbounded) { continuation in
             guard let data = try? JSONSerialization.data(withJSONObject: request),
                   let text = String(data: data, encoding: .utf8) else {
                 continuation.finish()

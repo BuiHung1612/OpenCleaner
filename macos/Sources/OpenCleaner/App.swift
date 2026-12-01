@@ -13,7 +13,8 @@ struct OpenCleanerApp: App {
         // needed when launched as a bare executable (`swift run`); a no-op inside the .app
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate()
-        Engine.setFast(UserDefaults.standard.bool(forKey: Engine.fastKey))
+        let fast = UserDefaults.standard.bool(forKey: Engine.fastKey)
+        Task { await Engine.setFast(fast) }
         // people who used an earlier version (it saved a window frame) skip the welcome
         let d = UserDefaults.standard
         if d.object(forKey: Welcome.key) == nil,

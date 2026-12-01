@@ -3,13 +3,19 @@
 
 import CryptoKit
 import Foundation
+import os
+
+enum PerformanceTrace {
+    static let signposter = OSSignposter(subsystem: "io.github.opencleaner", category: "Performance")
+}
 
 @dynamicMemberLookup
 struct JSON {
     let raw: Any?
+    let encodedData: Data?
 
-    init(_ raw: Any?) { self.raw = raw }
-    init(data: Data) { raw = try? JSONSerialization.jsonObject(with: data) }
+    init(_ raw: Any?) { self.raw = raw; encodedData = nil }
+    init(data: Data) { raw = try? JSONSerialization.jsonObject(with: data); encodedData = data }
 
     subscript(key: String) -> JSON { JSON((raw as? [String: Any])?[key]) }
     subscript(dynamicMember key: String) -> JSON { self[key] }
@@ -67,15 +73,19 @@ enum ResultCache {
     private static let io = DispatchQueue(label: "OpenCleaner.result-cache", qos: .utility)
 
     static func read(_ args: [String]) async -> (json: JSON, date: Date)? {
-        await withCheckedContinuation { reply in
+        let interval = PerformanceTrace.signposter.beginInterval("ResultCache.read", id: PerformanceTrace.signposter.makeSignpostID())
+        defer { PerformanceTrace.signposter.endInterval("ResultCache.read", interval) }
+        return await withCheckedContinuation { reply in
             io.async { reply.resume(returning: load(args)) }
         }
     }
 
     static func write(_ json: JSON, for args: [String]) async {
+        let interval = PerformanceTrace.signposter.beginInterval("ResultCache.write", id: PerformanceTrace.signposter.makeSignpostID())
+        defer { PerformanceTrace.signposter.endInterval("ResultCache.write", interval) }
         await withCheckedContinuation { reply in
             io.async {
-                if let raw = json.raw, let data = try? JSONSerialization.data(withJSONObject: raw) {
+                if json.raw != nil, let data = json.encodedData ?? json.raw.flatMap({ try? JSONSerialization.data(withJSONObject: $0) }) {
                     try? save(data, for: args)
                 }
                 reply.resume()

@@ -33,18 +33,18 @@ import Testing
     let fresh = try #require(model.volumes.first { $0.isStartup })
     #expect(fresh.total > 1)
     #expect(model.volume?.free == fresh.free && model.volume?.name == fresh.name)
-    let disk = try #require(Engine.call(["op": "status", "skip_trash": true]).disks.array.first)
+    let disk = try #require(await Engine.ask(["op": "status", "skip_trash": true]).disks.array.first)
     #expect(fresh.total == disk.total.double)
     // Other apps may write between the two readings.
     #expect(abs(fresh.free - ((disk.total.double ?? 0) - (disk.used.double ?? 0))) < 256_000_000)
 }
 
-@Test func maintenanceExplainsBothBenefitAndTradeoff() {
-    let tasks = Engine.call(["op": "maintenance"]).tasks.array
+@Test func maintenanceExplainsBothBenefitAndTradeoff() async {
+    let tasks = await Engine.ask(["op": "maintenance"]).tasks.array
     #expect(tasks.count == 5)
     #expect(tasks.allSatisfy { !($0.note.string ?? "").isEmpty && !($0.tradeoff.string ?? "").isEmpty })
-    #expect(Engine.call(["op": "status", "skip_trash": true]).trash_size.double == nil)
-    #expect(Engine.call(["op": "trash_size"]).ok.bool)
+    #expect(await Engine.ask(["op": "status", "skip_trash": true]).trash_size.double == nil)
+    #expect(await Engine.ask(["op": "trash_size"]).ok.bool)
 }
 
 @Test func listFilterMatchesAndSorts() {
