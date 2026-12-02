@@ -65,12 +65,18 @@ impl Report {
 
 /// Hard links seen so far, shared by the operands of one measurement (du counts a hard
 /// link once per run, across all its operands).
-#[derive(Default)]
-pub struct Links(Mutex<HashSet<(u64, u64)>>);
+/// Sharded by inode: trees full of hard links (pnpm stores, Homebrew) make every worker ask.
+pub struct Links([Mutex<HashSet<(u64, u64)>>; 64]);
+
+impl Default for Links {
+    fn default() -> Self {
+        Links(std::array::from_fn(|_| Mutex::new(HashSet::new())))
+    }
+}
 
 impl Links {
     pub(crate) fn first_time(&self, dev: u64, ino: u64) -> bool {
-        self.0.lock().unwrap().insert((dev, ino))
+        self.0[(ino as usize).wrapping_mul(0x9E37_79B9) >> 7 & 63].lock().unwrap().insert((dev, ino))
     }
 }
 

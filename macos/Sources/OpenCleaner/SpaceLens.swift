@@ -104,6 +104,8 @@ final class SpaceLensModel {
     @ObservationIgnored private var job: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var navigationUntil: ContinuousClock.Instant?
+    /// Live results redraw the whole page: at most one every 250 ms.
+    @ObservationIgnored private var lastProgress: ContinuousClock.Instant?
     func refreshVolumes() async {
         let fresh = await Task.detached(priority: .userInitiated) { Volume.all() }.value
         volumes = fresh
@@ -246,6 +248,9 @@ final class SpaceLensModel {
                     guard generation == token, !Task.isCancelled else { return }
                     switch event.event.string {
                     case "progress" where cache[key] == nil || live.contains(key):
+                        let now = ContinuousClock.now
+                        if let last = lastProgress, now - last < .milliseconds(250) { continue }
+                        lastProgress = now
                         let snapshot = await SpaceSnapshot.prepare(event, live: true)
                         guard generation == token, !Task.isCancelled else { return }
                         cache[key] = snapshot
@@ -702,7 +707,10 @@ struct BubbleChart: View {
                     .glassEffect(.clear, in: .circle)
                     .frame(width: side, height: side)
                     .scaleEffect(appeared ? 1 : 0.92)
-                ForEach(Array(bubbles.enumerated()), id: \.element.index) { rank, b in
+                // keyed by the folder, not its slot: a live reorder moves the bubble instead of
+                // rebinding it (which replayed its entrance spring)
+                ForEach(bubbles.enumerated().map { (rank: $0.offset, b: $0.element, id: items[$0.element.index].id) }, id: \.id) { r in
+                    let rank = r.rank, b = r.b
                     BubbleView(item: items[b.index], r: b.r, rank: rank, appeared: appeared || reduceMotion,
                                tint: items[b.index].entry == nil ? Color.white : Self.tints[rank % Self.tints.count],
                                hover: hover, reduceMotion: reduceMotion, open: open)

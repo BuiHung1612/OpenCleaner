@@ -201,7 +201,9 @@ fn worker(
     }
 }
 
-/// Runs this thread below interactive work: the machine stays responsive during a scan
+/// Runs this thread below interactive work (the UI thread stays above it; a scan the user is
+/// watching is not a background job, and at UTILITY its workers were starved by other apps,
+/// measured ~14% slower and far worse under load): the machine stays responsive during a scan
 /// or a removal, and the disk serves other apps first when they need it.
 pub fn background() {
     if FAST.load(Ordering::Relaxed) {
@@ -209,7 +211,7 @@ pub fn background() {
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
     #[cfg(windows)]
     unsafe {

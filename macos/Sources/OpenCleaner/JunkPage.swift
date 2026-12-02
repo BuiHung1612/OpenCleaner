@@ -8,7 +8,7 @@ final class JunkModel {
 
     private(set) var phase = Phase.idle
     /// The latest plan summary from the engine (partial while scanning, at most ~10 a second).
-    private(set) var plan = JSON(nil)
+    private(set) var plan = JSON(nil) { didSet { Self.itemsMemo = [:] } }
     var selected: Set<String> = []
     /// items unticked inside a selected rule (paths)
     var excluded: Set<String> = []
@@ -60,8 +60,21 @@ final class JunkModel {
     }
 
     /// The items a rule found, biggest first (as the engine lists them).
+    /// Parsed once per plan: the review reads a rule's items many times per redraw (sizes,
+    /// sorting, ticks), and each read re-wrapped every [path, bytes] pair.
     static func items(_ rule: JSON) -> [(path: String, bytes: Double)] {
-        rule.paths.array.compactMap { pair in
+        let raw = rule.paths.array
+        guard let id = rule.id.string else { return parse(raw) }
+        if let hit = itemsMemo[id], hit.count == raw.count { return hit.items }
+        let items = parse(raw)
+        itemsMemo[id] = (raw.count, items)
+        return items
+    }
+
+    private static var itemsMemo: [String: (count: Int, items: [(path: String, bytes: Double)])] = [:]
+
+    private static func parse(_ raw: [JSON]) -> [(path: String, bytes: Double)] {
+        raw.compactMap { pair in
             let p = pair.array
             guard p.count == 2, let path = p[0].string else { return nil }
             return (path, p[1].double ?? 0)

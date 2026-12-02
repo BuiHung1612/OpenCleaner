@@ -31,7 +31,7 @@ const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// followed. Other reparse points are ordinary files and folders to the user: OneDrive
 /// marks Desktop, Documents and every synced file that way, deduplication and compression
 /// too. Counting those as links hid whole OneDrive folders from every search.
-fn kind_of(attrs: u32, tag: u32) -> Kind {
+pub(super) fn kind_of(attrs: u32, tag: u32) -> Kind {
     let link = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
         && (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT);
     if link {
@@ -44,7 +44,7 @@ fn kind_of(attrs: u32, tag: u32) -> Kind {
 }
 
 /// Contents only in the cloud: opening it would download it.
-fn online_only(attrs: u32) -> bool {
+pub(super) fn online_only(attrs: u32) -> bool {
     attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE) != 0
 }
 

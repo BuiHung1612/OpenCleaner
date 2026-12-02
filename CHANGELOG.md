@@ -2,6 +2,13 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.17
+
+- macOS: icons load off the main thread, so rows and bubbles no longer freeze Back and other buttons while a scan hammers the disk. Space Lens redraws live results at most four times a second, and its bubbles move instead of replaying their entrance when sizes reorder.
+- macOS: scan workers run at user-initiated priority (about 14% faster in a measured run, and no longer starved by other apps); the window stays above them. Progress snapshots build only the largest 200 rows, and hard-link bookkeeping no longer shares one lock.
+- macOS: System Junk reads each rule's items once per scan instead of on every redraw, and review lists build only the visible rows. Folder checks and size formatters are reused instead of redone per row.
+- Windows (experimental, untested on real drives): when OpenCleaner runs as administrator, scanning a whole NTFS drive reads the drive's file table instead of every folder. Without administrator rights, or on other file systems, scans work as before.
+
 ## 0.3.16
 
 - macOS: Back and Scan Again in Space Lens no longer freeze while a scan runs. Scan progress is coalesced to the latest update, Space Lens rows and bubbles are parsed once off the main thread, and only the largest rows are drawn while a scan is still measuring.

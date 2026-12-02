@@ -17,6 +17,8 @@ mod portable;
 pub mod walk;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_mft;
 
 /// A temporary file name in `dir`, unique across processes (pid) and across jobs of this
 /// process (a counter), so two writers never share one.
@@ -143,6 +145,11 @@ pub fn read_dir_cancellable(
         }
     }
     #[cfg(windows)]
+    // only the scan's plain listing: Freed asks for details the table does not hold
+    if detail == Detail::Basic && win_mft::read_dir(dir, visit).is_some() {
+        return Ok(());
+    }
+    #[cfg(windows)]
     {
         let _ = detail;
         match win::read_dir(dir, cancel, visit) {
@@ -179,5 +186,36 @@ pub fn stat(path: &Path, detail: Detail) -> io::Result<Entry> {
     {
         let _ = detail;
         portable::stat(path)
+    }
+}
+
+/// Keeps the volume's file table loaded while a whole-drive scan runs (Windows, elevated, NTFS);
+/// a no-op everywhere else. Hold it for the duration of the scan.
+#[must_use]
+pub struct MftSession {
+    #[cfg(windows)]
+    letter: Option<char>,
+}
+
+/// Loads the NTFS file table when `root` is a whole drive, so the walk below it lists from
+/// memory instead of reading every directory. Loading stops early once `cancel` is set.
+pub fn mft_session(root: &Path, cancel: &AtomicBool) -> MftSession {
+    #[cfg(windows)]
+    {
+        MftSession { letter: win_mft::acquire(root, cancel) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, cancel);
+        MftSession {}
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MftSession {
+    fn drop(&mut self) {
+        if let Some(l) = self.letter {
+            win_mft::release(l);
+        }
     }
 }

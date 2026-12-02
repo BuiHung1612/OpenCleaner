@@ -1,6 +1,6 @@
 [package]
 name = "opencleaner"
-version = "0.3.16"
+version = "0.3.17"
 license = "MIT"
 edition = "2024"
 description = "OpenCleaner for Windows: native UI on the OpenCleaner engine"

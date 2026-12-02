@@ -4,6 +4,7 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct OpenCleanerApp: App {
@@ -520,11 +521,44 @@ struct Art: View {
     return c
 }()
 
+/// `NSWorkspace.icon(forFile:)` reads the file system, and during a scan the workers keep
+/// APFS busy: asked from a view body it froze the window. Icons load on a background queue
+/// (rows show a generic one meanwhile) and views re-render, at most every 100 ms, as they land.
+@MainActor @Observable private final class IconStore {
+    static let shared = IconStore()
+    private(set) var version = 0
+    @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var bumping = false
+    private nonisolated static let queue = DispatchQueue(label: "OpenCleaner.icons", qos: .userInitiated)
+    @ObservationIgnored let folder = NSWorkspace.shared.icon(for: .folder)
+    @ObservationIgnored let generic = NSWorkspace.shared.icon(for: .data)
+
+    func request(_ path: String) {
+        guard pending.insert(path).inserted else { return }
+        // one at a time: a long list must not start thousands of disk reads next to the scan
+        Self.queue.async {
+            let icon = NSWorkspace.shared.icon(forFile: path)
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.landed(path, icon) } }
+        }
+    }
+
+    private func landed(_ path: String, _ icon: NSImage) {
+        iconCache.setObject(icon, forKey: path as NSString)
+        pending.remove(path)
+        guard !bumping else { return }
+        bumping = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+            MainActor.assumeIsolated { self.bumping = false; self.version += 1 }
+        }
+    }
+}
+
 @MainActor func fileIcon(_ path: String) -> NSImage {
     if let hit = iconCache.object(forKey: path as NSString) { return hit }
-    let icon = NSWorkspace.shared.icon(forFile: path)
-    iconCache.setObject(icon, forKey: path as NSString)
-    return icon
+    let store = IconStore.shared
+    _ = store.version // views reading this icon re-render when icons land
+    store.request(path)
+    return (path as NSString).pathExtension.isEmpty ? store.folder : store.generic
 }
 
 /// The big round call-to-action at the bottom of a module page.
@@ -756,18 +790,28 @@ func memBytes(_ n: Double?) -> String {
 
 /// No decimals ("443 GB"): for tight spots like the sidebar.
 func shortBytes(_ n: Double) -> String {
-    let f = byteFormatter(.file, zeroKB: n == 0)
-    f.isAdaptive = false
+    let f = byteFormatter(.file, zeroKB: n == 0, adaptive: false)
     return f.string(fromByteCount: Int64(n))
 }
 
-private func byteFormatter(_ style: ByteCountFormatter.CountStyle, zeroKB: Bool) -> ByteCountFormatter {
+/// One formatter per (style, zeroKB): building one per call cost more than formatting, and
+/// rows, bubbles and tooltips format many sizes on every redraw.
+private let formatterLock = NSLock()
+nonisolated(unsafe) private var formatters: [String: ByteCountFormatter] = [:]
+
+private func byteFormatter(_ style: ByteCountFormatter.CountStyle, zeroKB: Bool, adaptive: Bool = true) -> ByteCountFormatter {
+    formatterLock.lock()
+    defer { formatterLock.unlock() }
+    let key = "\(style.rawValue)\(zeroKB)\(adaptive)"
+    if let f = formatters[key] { return f }
     let f = ByteCountFormatter()
     f.countStyle = style
+    f.isAdaptive = adaptive
     if zeroKB {
         f.allowsNonnumericFormatting = false
         f.allowedUnits = .useKB
     }
+    formatters[key] = f
     return f
 }
 

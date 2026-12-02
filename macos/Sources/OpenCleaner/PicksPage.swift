@@ -267,7 +267,7 @@ struct PicksList: View {
                     // while SwiftUI still holds rows built from the old one
                     let rows = group.indexes.filter(model.items.indices.contains)
                         .map { (index: $0, key: model.items[$0].path.string ?? "\($0)") }
-                    VStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         if !group.name.isEmpty {
                             Text(verbatim: PickText.group(group.name, first: rows.first.map { model.items[$0.index] }))
                                 .font(.app(13, weight: .semibold)).foregroundStyle(.dim)

@@ -10,11 +10,23 @@ struct Parts {
     var ticked: [String: Set<String>] = [:]
 
     /// A plain folder (not an app or another package) can be opened.
+    /// Remembered for 30 seconds: rows ask on every redraw, and each ask is two file-system
+    /// calls on the main thread. Short, because cleaning removes folders and other apps make them.
     static func canOpen(_ path: String) -> Bool {
+        canOpenLock.lock()
+        if let hit = canOpenMemo[path], Date().timeIntervalSince(hit.at) < 30 { canOpenLock.unlock(); return hit.answer }
+        canOpenLock.unlock()
         var dir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
+        let answer = FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
             && !NSWorkspace.shared.isFilePackage(atPath: path)
+        canOpenLock.lock()
+        if canOpenMemo.count > 20_000 { canOpenMemo.removeAll() }
+        canOpenMemo[path] = (answer, Date())
+        canOpenLock.unlock()
+        return answer
     }
+    private static let canOpenLock = NSLock()
+    nonisolated(unsafe) private static var canOpenMemo: [String: (answer: Bool, at: Date)] = [:]
 
     private func kids(_ folder: String) -> [String] { (children[folder] ?? []).compactMap(\.path.string) }
 

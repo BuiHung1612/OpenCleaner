@@ -69,6 +69,8 @@ pub fn list(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Listing),
 ) -> io::Result<Listing> {
+    // a whole-drive scan on Windows lists from the NTFS file table when it may read it
+    let _mft = fs::mft_session(dir, cancel);
     let links = Links::default();
     let mut parts = Vec::new();
     fs::read_dir(dir, Detail::Basic, &mut |e: &Entry| {
@@ -214,16 +216,15 @@ fn measure(
         .collect();
 
     let snapshot = |done: bool| {
-        let entries: Vec<Item> = parts
+        let rows: Vec<Row> = parts
             .iter()
             .enumerate()
-            .map(|(i, p)| Item {
-                name: p.name.clone(),
-                path: p.path.clone(),
+            .map(|(i, p)| Row {
+                i,
+                name: &p.name,
                 size: sizer.sizes[i].load(Ordering::Relaxed),
                 files: sizer.files[i].load(Ordering::Relaxed),
-                is_dir: p.is_dir,
-                scan_status: if sizer.partial[i].load(Ordering::Relaxed)
+                status: if sizer.partial[i].load(Ordering::Relaxed)
                     || (done && cancel.load(Ordering::Relaxed))
                 {
                     "partial"
@@ -232,14 +233,25 @@ fn measure(
                 } else {
                     "scanning"
                 },
-                selectable: !overview,
             })
-            .filter(|item| !overview || item.size > 0)
+            .filter(|r| !overview || r.size > 0)
             .collect();
         summarize(
             path.clone(),
             overview,
-            entries,
+            rows,
+            |r| {
+                let p = &parts[r.i];
+                Item {
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    size: r.size,
+                    files: r.files,
+                    is_dir: p.is_dir,
+                    scan_status: r.status,
+                    selectable: !overview,
+                }
+            },
             cancel.load(Ordering::Relaxed),
             done,
         )
@@ -273,31 +285,47 @@ fn measure(
     listing
 }
 
-/// Totals and status always describe all children, even in a capped progress preview.
-fn summarize(
+/// What a snapshot knows of one child without building its `Item` (names and paths are
+/// cloned only for the rows that are shown).
+struct Row<'a> {
+    i: usize,
+    name: &'a str,
+    size: u64,
+    files: u64,
+    status: &'static str,
+}
+
+/// Totals and status always describe all children, even in a capped progress preview, which
+/// builds only the largest 200 `Item`s: a folder with tens of thousands of children is
+/// snapshotted five times a second.
+fn summarize<'a>(
     path: Option<PathBuf>,
     overview: bool,
-    mut entries: Vec<Item>,
+    mut rows: Vec<Row<'a>>,
+    make: impl Fn(&Row<'a>) -> Item,
     cancelled: bool,
     done: bool,
 ) -> Listing {
-    sort(&mut entries);
-    let total_size = entries.iter().map(|e| e.size).sum();
-    let total_files = entries.iter().map(|e| e.files).sum();
-    let scan_status = if entries.iter().any(|e| e.scan_status == "partial") {
+    let total_size = rows.iter().map(|r| r.size).sum();
+    let total_files = rows.iter().map(|r| r.files).sum();
+    let scan_status = if rows.iter().any(|r| r.status == "partial") {
         "partial"
-    } else if entries.iter().any(|e| e.scan_status == "scanning") {
+    } else if rows.iter().any(|r| r.status == "scanning") {
         "scanning"
     } else {
         "complete"
     };
-    if !done {
-        entries.truncate(200);
+    // largest first; equal sizes by name so the order is stable
+    let order = |a: &Row, b: &Row| b.size.cmp(&a.size).then_with(|| a.name.cmp(b.name));
+    if !done && rows.len() > 200 {
+        rows.select_nth_unstable_by(199, order);
+        rows.truncate(200);
     }
+    rows.sort_by(order);
     Listing {
         path,
         overview,
-        entries,
+        entries: rows.iter().map(make).collect(),
         total_size,
         total_files,
         scan_status,
@@ -311,18 +339,29 @@ mod tests {
 
     #[test]
     fn progress_caps_rows_but_keeps_full_totals_and_status() {
-        let entries: Vec<Item> = (0..250)
-            .map(|i| Item {
-                name: format!("{i:03}"),
-                path: PathBuf::from(format!("/{i}")),
-                size: i,
-                files: 1,
-                is_dir: true,
-                scan_status: if i == 0 { "partial" } else { "complete" },
-                selectable: true,
-            })
-            .collect();
-        let progress = summarize(None, false, entries.clone(), true, false);
+        let names: Vec<String> = (0..250).map(|i| format!("{i:03}")).collect();
+        let rows = || {
+            (0..250u64)
+                .rev() // arrive unsorted
+                .map(|i| Row {
+                    i: i as usize,
+                    name: &names[i as usize],
+                    size: i,
+                    files: 1,
+                    status: if i == 0 { "partial" } else { "complete" },
+                })
+                .collect::<Vec<_>>()
+        };
+        let make = |r: &Row| Item {
+            name: r.name.to_string(),
+            path: PathBuf::from(format!("/{}", r.i)),
+            size: r.size,
+            files: r.files,
+            is_dir: true,
+            scan_status: r.status,
+            selectable: true,
+        };
+        let progress = summarize(None, false, rows(), make, true, false);
         assert_eq!(progress.entries.len(), 200);
         assert_eq!(progress.entries.first().unwrap().size, 249);
         assert_eq!(progress.entries.last().unwrap().size, 50);
@@ -330,7 +369,7 @@ mod tests {
         assert_eq!(progress.total_files, 250);
         assert_eq!(progress.scan_status, "partial");
         assert!(progress.cancelled);
-        let final_listing = summarize(None, false, entries, false, true);
+        let final_listing = summarize(None, false, rows(), make, false, true);
         assert_eq!(final_listing.entries.len(), 250);
         assert_eq!(progress.total_size, final_listing.total_size);
     }
