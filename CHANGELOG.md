@@ -2,6 +2,15 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.18
+
+- macOS: buttons, switches and the search field now react to a click anywhere on them, not only on their icon or text. The tick circles in Space Lens and the small chevron and minus buttons have a larger target.
+- macOS Space Lens: the startup disk's "System & other" row is broken down. System, Private data, Optional software and Unix tools are named rows (not selectable), "Purgeable" shows the space macOS gives back when it needs room (with the number of local Time Machine snapshots), and a folder that could not be read says so, with a button to open Full Disk Access.
+- Space Lens: a folder with hundreds of files lists its folders and its 300 biggest files, and the rest as one "smaller files" row with their total size and count. Folders a tool regenerates (`node_modules` beside a `package.json`, `target` beside a `Cargo.toml`, caches tagged by Cargo or Swift Package Manager…) are marked "Safe to clean".
+- Scans use one thread per core from 8 cores up (about 9% faster than before in a measured run, with the responsiveness of the machine unchanged), skip empty folders on APFS, and no longer download cloud files that are not on the Mac: those folders show as partly measured.
+- macOS: System Junk filters and sorts its lists once instead of on every redraw.
+- Windows (experimental, untested on real drives): repeat Space Lens scans use the NTFS change journal, readable without administrator rights, to reread only the folders that changed.
+
 ## 0.3.17
 
 - macOS: icons load off the main thread, so rows and bubbles no longer freeze Back and other buttons while a scan hammers the disk. Space Lens redraws live results at most four times a second, and its bubbles move instead of replaying their entrance when sizes reorder.

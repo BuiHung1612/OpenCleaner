@@ -2031,7 +2031,9 @@ impl State {
                 }
                 let is_dir = e["is_dir"] == true;
                 c.icon(R::new(row.x + 36.0, row.y, 26.0, row.h), if is_dir { FOLDER } else { FILE }, 17.0, fg());
-                c.text(R::new(row.x + 68.0, row.y + 4.0, row.w - 190.0, 20.0), e["name"].as_str().unwrap_or("?"), 14.0, true, fg(), Align::Left);
+                let rest = e["rest"] == true;
+                let name = if rest { format!("{} smaller files", e["files"].as_u64().unwrap_or(0)) } else { e["name"].as_str().unwrap_or("?").to_string() };
+                c.text(R::new(row.x + 68.0, row.y + 4.0, row.w - 190.0, 20.0), &name, 14.0, true, fg(), Align::Left);
                 if e["scan_status"] == "partial" {
                     c.text(R::new(row.x + 68.0, row.y + 24.0, row.w - 190.0, 18.0), "Partly measured", 12.0, false, dim(), Align::Left);
                 }
@@ -2041,7 +2043,7 @@ impl State {
                     if row.intersects(&list_r) {
                         st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), Action::SpaceOpen(Some(path.clone())));
                     }
-                } else if row.intersects(&list_r) {
+                } else if !rest && row.intersects(&list_r) {
                     st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), Action::Reveal(path.clone()));
                 }
                 yy += 50.0;

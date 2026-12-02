@@ -6,6 +6,7 @@
 pub mod api;
 pub mod apps;
 pub mod clean;
+pub mod cleanable;
 pub mod context;
 pub mod devtools;
 pub mod dircache;
@@ -31,5 +32,7 @@ pub mod space;
 pub mod startup;
 pub mod status;
 pub mod trash;
+#[cfg(windows)]
+pub mod usn;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

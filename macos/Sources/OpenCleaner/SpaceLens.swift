@@ -54,16 +54,94 @@ struct SpaceEntry: Sendable, Identifiable {
     let selectable: Bool
     let cleanable: Bool
     let scanStatus: String?
-    var id: String { path }
+    /// The many smaller files of the folder as one row: no file of its own, never opened.
+    let rest: Bool
+    /// Some of it was refused for lack of permission (Full Disk Access may add to it).
+    let denied: Bool
+    /// A row the app made up to explain part of the disk (no folder behind it).
+    let symbol: String?
+    let note: String?
+    var id: String { rest ? path + "\u{0}smaller" : path }
+    /// Rows that stand for no file or folder of their own: never opened, previewed or listed.
+    var inert: Bool { rest || symbol != nil }
 
     init(_ json: JSON) {
         path = json.path.string ?? ""
-        name = json.displayName
+        rest = json.rest.bool
+        denied = json.denied.bool
+        symbol = nil
+        note = nil
+        name = rest ? String(localized: "\(Int(json.files.double ?? 0)) smaller files") : json.displayName
         size = json.size.double ?? 0
         isDir = json.is_dir.bool
         selectable = json.selectable.bool
         cleanable = json.cleanable.bool
         scanStatus = json.scan_status.string
+    }
+
+    /// A made-up row (see `symbol`) or a copy of `base` with another size and a note.
+    init(name: String, size: Double, symbol: String? = nil, note: String, like base: SpaceEntry? = nil) {
+        path = base?.path ?? "\u{0}" + name
+        self.name = name
+        self.size = size
+        isDir = false
+        selectable = false
+        cleanable = false
+        scanStatus = "complete"
+        rest = false
+        denied = false
+        self.symbol = symbol
+        self.note = note
+    }
+}
+
+/// What the startup disk's remainder ("System & other") is made of, as far as the system says.
+enum DiskRemainder {
+    /// Space macOS gives back when something needs it (local Time Machine snapshots, caches,
+    /// iCloud copies): counted as used, but not by any folder.
+    static func purgeable() -> Double {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let v = try? URL(fileURLWithPath: "/System/Volumes/Data").resourceValues(forKeys: keys),
+              let important = v.volumeAvailableCapacityForImportantUsage, let free = v.volumeAvailableCapacity
+        else { return 0 }
+        return max(0, Double(important) - Double(free))
+    }
+
+    /// Local Time Machine snapshots (`tmutil`); 0 when none or it does not answer in time.
+    static func snapshots() -> Int {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
+        p.arguments = ["listlocalsnapshots", "/"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        guard (try? p.run()) != nil else { return 0 }
+        if done.wait(timeout: .now() + 3) == .timedOut { p.terminate(); return 0 }
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return text.split(separator: "\n").filter { $0.hasPrefix("com.apple.TimeMachine.") }.count
+    }
+
+    /// Replaces the engine's "System & other" row by "Purgeable" and what is left of it.
+    static func split(_ entries: [SpaceEntry]) -> [SpaceEntry] {
+        guard let i = entries.firstIndex(where: { $0.path == "/" && !$0.selectable && !$0.isDir && !$0.inert }) else { return entries }
+        let rest = entries[i]
+        let purgeable = min(purgeable(), rest.size)
+        var out = entries
+        var rows: [SpaceEntry] = []
+        if purgeable >= 100_000_000 {
+            let n = snapshots()
+            let note = n > 0
+                ? String(localized: "macOS frees this when it needs room. Includes \(n) local Time Machine snapshots.")
+                : String(localized: "macOS frees this when it needs room: local snapshots, caches and iCloud copies.")
+            rows.append(SpaceEntry(name: String(localized: "Purgeable"), size: purgeable, symbol: "arrow.3.trianglepath", note: note))
+        }
+        rows.append(SpaceEntry(name: rest.name, size: rest.size - purgeable,
+                               note: String(localized: "Not in any folder above: other volumes of the disk, and what could not be read."),
+                               like: rest))
+        out.replaceSubrange(i...i, with: rows)
+        return out.sorted { $0.size > $1.size }
     }
 }
 
@@ -75,7 +153,9 @@ struct SpaceSnapshot {
     init(_ json: JSON, live: Bool) {
         self.json = json
         let all = json.entries.raw as? [Any] ?? []
-        entries = (live ? all.prefix(150) : all[...]).map { SpaceEntry(JSON($0)) }
+        let parsed = (live ? all.prefix(150) : all[...]).map { SpaceEntry(JSON($0)) }
+        // the startup disk's overview, once complete (a live one has no remainder yet)
+        entries = !live && json.overview.bool ? DiskRemainder.split(parsed) : parsed
         bubbles = BubbleItem.from(entries)
     }
 
@@ -471,6 +551,10 @@ struct SpaceLensPage: View {
                             Text("Some folders could not be read fully; sizes are at least this big.")
                                 .font(.app(12)).foregroundStyle(.dim)
                                 .multilineTextAlignment(.center)
+                            if model.entries.contains(where: \.denied) {
+                                // Full Disk Access is the user's to give, in System Settings
+                                Button(String(localized: "Grant Access…"), action: openFullDiskAccess).buttonStyle(.pill)
+                            }
                         }
                     }
                 }
@@ -604,16 +688,24 @@ struct EntryRow: View {
         HStack(spacing: 12) {
             // overview rows (Home, Applications…) are summaries: never offered for removal
             Button(action: toggle) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.app(17))
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.app(17)).frame(width: 28, height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .opacity(entry.selectable ? 1 : 0)
             .disabled(!entry.selectable)
-            Image(nsImage: fileIcon(path)).resizable().frame(width: 34, height: 34)
+            if entry.rest || entry.symbol != nil {
+                Image(systemName: entry.symbol ?? "doc.on.doc").font(.app(20)).frame(width: 34, height: 34)
+            } else {
+                Image(nsImage: fileIcon(path)).resizable().frame(width: 34, height: 34)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name).font(.app(14, weight: .medium)).lineLimit(1)
-                if entry.cleanable {
+                if let note = entry.note {
+                    Text(verbatim: note).font(.app(12)).foregroundStyle(.dim).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                } else if entry.cleanable {
                     Text("Safe to clean").font(.app(12)).foregroundStyle(Color.ok)
+                } else if entry.denied {
+                    Text("Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
                 } else if entry.scanStatus == "partial" {
                     Text("Partly measured").font(.app(12)).foregroundStyle(.dim)
                 }
@@ -637,8 +729,8 @@ struct EntryRow: View {
         .accessibilityAction(.default, open)
         .accessibilityAction(named: String(localized: "Open"), open)
         .accessibilityAction(named: selected ? String(localized: "Deselect") : String(localized: "Select"), toggle)
-        .peekable(path)
-        .contextMenu { FileMenu(path: path) }
+        .peekable(entry.inert || path == "/" ? "" : path)
+        .contextMenu { if !entry.inert && path != "/" { FileMenu(path: path) } }
     }
 }
 
@@ -662,10 +754,11 @@ struct BubbleItem: Sendable, Identifiable {
 
     /// Entries under 1.5% of the total would be specks; they stay in the list, merged here.
     static func from(_ entries: [SpaceEntry]) -> [BubbleItem] {
-        let sized = entries.filter { $0.size > 0 }.sorted { $0.size > $1.size }
+        let sized = entries.filter { $0.size > 0 }
         let total = sized.map(\.size).reduce(0, +)
         guard total > 0 else { return [] }
-        let big = sized.prefix(14).filter { $0.size >= total * 0.015 }
+        // the "smaller files" row is no bubble of its own: it counts in "Others"
+        let big = sized.filter { !$0.inert }.sorted { $0.size > $1.size }.prefix(14).filter { $0.size >= total * 0.015 }
         var items = big.map { e in
             BubbleItem(id: e.path, name: e.name, size: e.size, entry: e)
         }

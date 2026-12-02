@@ -38,6 +38,15 @@ pub struct Item {
     /// A real item the user may act on. Overview rows (Home, Applications, System &
     /// other…) are summaries and must never be offered for removal.
     pub selectable: bool,
+    /// Stands for the many smaller files of the folder, listed as one row (`merge_small`).
+    /// Its path is the folder itself; it can be neither opened nor removed.
+    pub rest: bool,
+    /// A folder a tool regenerates (`cleanable.rs`): worth highlighting, never removed for
+    /// the user.
+    pub cleanable: bool,
+    /// Some of it could not be read for lack of permission (so Full Disk Access may add
+    /// to it): `scan_status` is then "partial" too.
+    pub denied: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +159,9 @@ pub fn overview(
                 is_dir: false,
                 scan_status: "complete",
                 selectable: false,
+                rest: false,
+                cleanable: false,
+                denied: false,
             });
             listing.total_size += rest;
             sort(&mut listing.entries);
@@ -174,8 +186,6 @@ fn measure(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Listing),
 ) -> Listing {
-    // before anything is read: changes after this id are replayed by the next scan
-    let ev = cache.map_or(0, |_| dircache::event_id());
     let watched: Vec<PathBuf> = match &path {
         Some(p) => vec![p.clone()],
         None => parts
@@ -184,13 +194,15 @@ fn measure(
             .map(|p| p.path.clone())
             .collect(),
     };
+    // before anything is read: changes after these positions are replayed by the next scan
+    let marks = cache.map_or_else(dircache::Marks::default, |_| dircache::Marks::start(&watched));
     let mut sizer = PartSizer {
         left: parts
             .iter()
             .map(|p| AtomicU64::new(u64::from(p.walk)))
             .collect(),
         cache: cache.map(|c| dircache::load_in_background(c, watched)),
-        ev,
+        marks,
         found: Mutex::new(Vec::new()),
         now: dircache::now(),
         sizes: parts.iter().map(|p| AtomicU64::new(p.fixed)).collect(),
@@ -199,6 +211,7 @@ fn measure(
             .map(|p| AtomicU64::new(u64::from(!p.is_dir)))
             .collect(),
         partial: parts.iter().map(|_| AtomicBool::new(false)).collect(),
+        denied: parts.iter().map(|_| AtomicBool::new(false)).collect(),
         links,
         skip,
         errors: Mutex::new(Vec::new()),
@@ -249,7 +262,10 @@ fn measure(
                     files: r.files,
                     is_dir: p.is_dir,
                     scan_status: r.status,
-                    selectable: !overview,
+                    selectable: !overview && !protected(&p.path),
+                    rest: false,
+                    cleanable: false,
+                    denied: sizer.denied[r.i].load(Ordering::Relaxed),
                 }
             },
             cancel.load(Ordering::Relaxed),
@@ -277,12 +293,81 @@ fn measure(
             }
         }
     });
-    let listing = snapshot(true);
+    let mut listing = snapshot(true);
+    if !overview && let Some(dir) = &path {
+        mark_cleanable(&mut listing.entries);
+        merge_small(dir, &mut listing.entries);
+    }
     if let Some(dir) = cache {
         let old = sizer.cache.take().and_then(|c| c.get().cloned());
-        dircache::store(dir, old, sizer.found.into_inner().unwrap());
+        dircache::store(dir, old, sizer.found.into_inner().unwrap(), &sizer.marks);
     }
     listing
+}
+
+/// Flags the folders of a finished listing that a tool regenerates. Before `merge_small`:
+/// the project file that vouches for one (a small `package.json`) may be merged away.
+fn mark_cleanable(entries: &mut [Item]) {
+    let names: std::collections::HashSet<String> = entries.iter().map(|e| e.name.clone()).collect();
+    for e in entries.iter_mut().filter(|e| e.is_dir) {
+        e.cleanable = crate::cleanable::is_cleanable(&e.path, &e.name, e.size, |m| names.contains(m));
+    }
+}
+
+/// Parts of the system the user cannot clean from here: SIP guards most of them, and
+/// the rest (swap, system databases, caches the OS rebuilds) is not for hand removal.
+#[cfg(target_os = "macos")]
+fn protected(path: &Path) -> bool {
+    ["/System", "/usr", "/bin", "/sbin", "/private", "/cores"]
+        .iter()
+        .any(|p| path.starts_with(p))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn protected(_path: &Path) -> bool {
+    false
+}
+
+/// Files kept as rows of their own in a folder's listing (the biggest); the rest are one row.
+const FILES_KEPT: usize = 300;
+/// Fewer left over than this are not worth a row of their own.
+const MERGE_MIN: usize = 50;
+
+/// A folder with tens of thousands of files (a cache, `node_modules`) would be as many rows
+/// to send, parse and draw, almost all of them a few KB. Keeps its folders and its biggest
+/// `FILES_KEPT` files; the others become one "smaller files" row with their total size and
+/// count. `entries` is sorted largest first, so the kept files are the leading ones.
+fn merge_small(dir: &Path, entries: &mut Vec<Item>) {
+    if entries.iter().filter(|e| !e.is_dir).count() < FILES_KEPT + MERGE_MIN {
+        return;
+    }
+    let (mut kept, mut size, mut files, mut partial) = (0, 0u64, 0u64, false);
+    entries.retain(|e| {
+        if e.is_dir {
+            return true;
+        }
+        kept += 1;
+        if kept <= FILES_KEPT {
+            return true;
+        }
+        size += e.size;
+        files += e.files;
+        partial |= e.scan_status == "partial";
+        false
+    });
+    entries.push(Item {
+        name: "smaller files".into(),
+        path: dir.to_path_buf(),
+        size,
+        files,
+        is_dir: false,
+        scan_status: if partial { "partial" } else { "complete" },
+        selectable: false,
+        rest: true,
+        cleanable: false,
+        denied: false,
+    });
+    sort(entries);
 }
 
 /// What a snapshot knows of one child without building its `Item` (names and paths are
@@ -360,6 +445,9 @@ mod tests {
             is_dir: true,
             scan_status: r.status,
             selectable: true,
+            rest: false,
+            cleanable: false,
+            denied: false,
         };
         let progress = summarize(None, false, rows(), make, true, false);
         assert_eq!(progress.entries.len(), 200);
@@ -372,6 +460,47 @@ mod tests {
         let final_listing = summarize(None, false, rows(), make, false, true);
         assert_eq!(final_listing.entries.len(), 250);
         assert_eq!(progress.total_size, final_listing.total_size);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn item(name: String, size: u64, is_dir: bool) -> Item {
+        Item {
+            path: PathBuf::from(&name),
+            name,
+            size,
+            files: 1,
+            is_dir,
+            scan_status: "complete",
+            selectable: true,
+            rest: false,
+            cleanable: false,
+            denied: false,
+        }
+    }
+
+    #[test]
+    fn small_files_become_one_row_and_nothing_is_lost() {
+        let mut v: Vec<Item> = (0..1000u64).map(|i| item(format!("f{i}"), i, false)).collect();
+        v.push(item("dir".into(), 1, true)); // a folder is never merged, however small
+        sort(&mut v);
+        let total: u64 = v.iter().map(|e| e.size).sum();
+        merge_small(Path::new("/x"), &mut v);
+        assert_eq!(v.iter().filter(|e| !e.is_dir && !e.rest).count(), FILES_KEPT);
+        assert!(v.iter().any(|e| e.is_dir));
+        let rest = v.iter().find(|e| e.rest).unwrap();
+        assert_eq!((rest.files, rest.selectable, rest.is_dir), (700, false, false));
+        assert_eq!(v.iter().map(|e| e.size).sum::<u64>(), total);
+        // the biggest file is still listed, and the order stays largest first
+        assert!(v.iter().any(|e| e.size == 999 && !e.rest));
+        assert!(v.windows(2).all(|w| w[0].size >= w[1].size));
+        // few files: untouched
+        let mut few: Vec<Item> = (0..FILES_KEPT as u64).map(|i| item(format!("f{i}"), i, false)).collect();
+        merge_small(Path::new("/x"), &mut few);
+        assert!(few.iter().all(|e| !e.rest));
     }
 }
 
@@ -394,10 +523,12 @@ struct PartSizer {
     found: Mutex<Vec<Rec>>,
     now: i64,
     /// FSEvents id at the start of the scan (0: none)
-    ev: u64,
+    marks: dircache::Marks,
     sizes: Vec<AtomicU64>,
     files: Vec<AtomicU64>,
     partial: Vec<AtomicBool>,
+    /// some of the part was refused for lack of permission
+    denied: Vec<AtomicBool>,
     links: Links,
     /// directories that are parts of their own, by parent
     skip: HashMap<PathBuf, Vec<OsString>>,
@@ -477,7 +608,7 @@ impl Visitor for PartSizer {
                 ino: me.ino,
                 mtime: me.mtime.unwrap_or_default(),
                 at: self.now,
-                ev: self.ev,
+                ev: self.marks.ev(me.dev),
                 ..Rec::default()
             }));
             return false;
@@ -546,12 +677,34 @@ impl Visitor for PartSizer {
         }
     }
 
+    /// An empty subdirectory: nothing in it to size (its own blocks were counted by `entry`).
+    /// Done as `known` and `done` would after reading it, record included, so that a
+    /// repeat scan takes it from the cache and does not open it either.
+    fn empty(&self, _dir: &Path, tag: u32, e: &Entry) -> bool {
+        self.left[tag as usize].fetch_sub(1, Ordering::Relaxed);
+        // modified in the last seconds: it could change again within the same mtime
+        if self.cache.is_some() && e.ino != 0 && e.mtime + 2 <= self.now {
+            self.found.lock().unwrap().push(Rec {
+                dev: e.dev,
+                ino: e.ino,
+                mtime: e.mtime,
+                at: self.now,
+                ev: self.marks.ev(e.dev),
+                ..Rec::default()
+            });
+        }
+        true
+    }
+
     fn error(&self, path: &Path, tag: u32, err: io::Error) {
         self.note(|r| *r = None);
         if err.kind() == io::ErrorKind::NotFound {
             return;
         }
         self.partial[tag as usize].store(true, Ordering::Relaxed);
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            self.denied[tag as usize].store(true, Ordering::Relaxed);
+        }
         let mut errors = self.errors.lock().unwrap();
         if errors.len() < 20 {
             errors.push(format!("{}: {err}", path.display()));
@@ -578,6 +731,12 @@ fn overview_roots() -> Vec<(String, PathBuf)> {
         ("Home".into(), home()),
         ("Applications".into(), PathBuf::from("/Applications")),
         ("System Library".into(), PathBuf::from("/Library")),
+        // what the volume holds outside those three: named, so "System & other" is only
+        // what no folder explains
+        ("System".into(), PathBuf::from("/System")),
+        ("Private data".into(), PathBuf::from("/private")),
+        ("Optional software".into(), PathBuf::from("/opt")),
+        ("Unix tools".into(), PathBuf::from("/usr")),
     ]
 }
 

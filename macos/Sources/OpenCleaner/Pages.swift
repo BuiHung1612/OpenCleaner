@@ -292,6 +292,7 @@ struct HistoryPage: View {
                                     if opened.contains(key) { opened.remove(key) } else { opened.insert(key) }
                                 } label: {
                                     Image(systemName: opened.contains(key) ? "chevron.up" : "chevron.down")
+                                        .frame(width: 28, height: 28).contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .help(String(localized: "Show what was skipped or not removed, and why"))
@@ -617,6 +618,7 @@ private struct CleaningSettings: View {
                         Spacer()
                         Button { saveExclusions(exclusions.filter { $0 != path }) } label: {
                             Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(String(localized: "Remove"))

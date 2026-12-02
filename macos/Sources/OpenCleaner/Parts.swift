@@ -256,8 +256,8 @@ extension View {
 
     /// A row Space previews once the pointer is on it or it was clicked.
     func peekable(_ path: String) -> some View {
-        onHover { if $0 { Peek.shared.current = path } }
-            .simultaneousGesture(TapGesture().onEnded { Peek.shared.current = path })
+        onHover { if $0, !path.isEmpty { Peek.shared.current = path } }
+            .simultaneousGesture(TapGesture().onEnded { if !path.isEmpty { Peek.shared.current = path } })
     }
 }
 
@@ -268,6 +268,7 @@ struct ListFilter {
     var sort = Sort.size
 
     func matches(_ texts: String...) -> Bool {
+        if query.isEmpty { return true }  // the common case: no per-row trimming or allocation
         let q = query.trimmingCharacters(in: .whitespaces)
         return q.isEmpty || texts.contains { $0.localizedCaseInsensitiveContains(q) }
     }
@@ -276,7 +277,8 @@ struct ListFilter {
     func sorted<T>(_ rows: [T], name: (T) -> String, size: (T) -> Double) -> [T] {
         switch sort {
         case .size: rows.sorted { size($0) > size($1) }
-        case .name: rows.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending }
+        case .name:  // names built once per row, not once per comparison
+            rows.map { (name($0), $0) }.sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }.map(\.1)
         }
     }
 }
@@ -302,6 +304,9 @@ struct SearchField: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .glassEffect(.clear.tint(.white.opacity(0.07)), in: .capsule)
+        // a click anywhere on the capsule puts the cursor in the field
+        .contentShape(.capsule)
+        .onTapGesture { focused = true }
         .background {
             Button { focused = true } label: { EmptyView() }
                 .keyboardShortcut("f", modifiers: .command)

@@ -353,7 +353,7 @@ struct JunkPage: View {
 
     /// A rule stays when its title or one of its items matches the search.
     private func shownRules(_ group: JSON) -> [JSON] {
-        filter.sorted(group.rules.array.filter { !shownItems($0).isEmpty || filter.matches(tr($0.title.string ?? "")) },
+        filter.sorted(group.rules.array.filter { filter.matches(tr($0.title.string ?? "")) || JunkModel.items($0).contains { filter.matches($0.path) } },
                       name: { tr($0.title.string ?? "") }, size: { $0.bytes.double ?? 0 })
     }
 

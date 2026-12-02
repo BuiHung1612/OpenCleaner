@@ -5,14 +5,16 @@
 //! subdirectories (name, size, file id) come from the record too. Two ways to know that a
 //! record still holds:
 //!
-//! 1. FSEvents (macOS). A scan notes the event id at its start in every record it writes,
+//! 1. FSEvents (macOS) or the NTFS change journal (Windows, `usn.rs`, no administrator
+//!    rights needed; it names the changed folders by file id, so no stat is needed to
+//!    map them, and a window of `VOUCHED_AGE` applies). The text below is about FSEvents. A scan notes the event id at its start in every record it writes,
 //!    and each volume's event store UUID in a side file. The next scan replays the history
 //!    of its roots since the oldest such id (`fsevents.rs`) and stats each directory the
 //!    events name. FSEvents reports any change to a directory's entries, a file written in
 //!    place included, as that directory; so a record no later event names is trusted
 //!    *without a stat* (a repeat scan becomes table lookups) for `VOUCHED_AGE`, and one an
 //!    event names is read again whatever its mtime.
-//! 2. Otherwise (Windows; macOS when the history broke: dropped events, wrapped ids, a
+//! 2. Otherwise (Windows on a volume without a journal, or when it was lost; macOS when the history broke: dropped events, wrapped ids, a
 //!    subtree to rescan, a mount, a volume whose event store changed, no stored id), the
 //!    directory is stat-ed and its mtime compared. That covers entries added, removed or
 //!    renamed, but NOT a file growing or shrinking in place (a log, a database, a VM disk):
@@ -46,9 +48,12 @@ use std::sync::{Arc, OnceLock};
 /// growth can be).
 pub const MAX_AGE: i64 = 3600;
 /// Seconds a record FSEvents vouches for is trusted; past that it is read again anyway.
-pub const VOUCHED_AGE: i64 = 24 * 3600;
+///
+/// Windows: shorter, as NTFS posts the changes of a file that is still open only when it
+/// closes (`usn.rs`), so a growing log or database can look unchanged for a while.
+pub const VOUCHED_AGE: i64 = if cfg!(windows) { 6 * 3600 } else { 24 * 3600 };
 /// Seconds a record is kept in the file.
-const KEPT: i64 = if cfg!(target_os = "macos") {
+const KEPT: i64 = if cfg!(any(target_os = "macos", windows)) {
     VOUCHED_AGE
 } else {
     MAX_AGE
@@ -286,12 +291,12 @@ fn file(dir: &Path) -> PathBuf {
 }
 
 /// Per volume: dev, event store UUID, first event id records on it may rely on.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn volumes_file(dir: &Path) -> PathBuf {
     dir.join("space-dirs-v5.vol")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn read_volumes(dir: &Path) -> HashMap<u64, (u128, u64)> {
     let bytes = std::fs::read(volumes_file(dir)).unwrap_or_default();
     bytes
@@ -438,9 +443,9 @@ pub fn load_in_background(dir: &Path, roots: Vec<PathBuf>) -> Arc<OnceLock<Arc<T
         crate::fs::walk::background();
         let table = Arc::new(read(&dir));
         let _ = fill.set(table.clone());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let history = table.replay(&dir, &roots);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let history = None;
         drop(roots);
         let _ = table.history.set(history);
@@ -448,12 +453,122 @@ pub fn load_in_background(dir: &Path, roots: Vec<PathBuf>) -> Arc<OnceLock<Arc<T
     slot
 }
 
-/// The FSEvents id a scan starting now writes in its records (0: no FSEvents).
-pub fn event_id() -> u64 {
+/// Where each volume's change log stood when a scan started: the position its records
+/// carry in `ev`, so the next scan asks what changed after it.
+#[derive(Default)]
+pub struct Marks {
+    /// FSEvents ids are global to the machine
     #[cfg(target_os = "macos")]
-    return crate::fsevents::current_id();
-    #[cfg(not(target_os = "macos"))]
-    0
+    id: u64,
+    /// per volume (dev): the journal's next position, and the journal's id
+    #[cfg(windows)]
+    vols: HashMap<u64, (u64, u64)>,
+}
+
+impl Marks {
+    /// Taken before anything is read: changes after it are replayed by the next scan.
+    pub fn start(roots: &[PathBuf]) -> Marks {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = roots;
+            Marks {
+                id: crate::fsevents::current_id(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut vols = HashMap::new();
+            for root in roots {
+                let (Ok(e), Some(j)) = (crate::fs::stat(root, crate::fs::Detail::Basic), crate::usn::query(root))
+                else {
+                    continue;
+                };
+                vols.entry(e.dev).or_insert((j.next.max(0) as u64, j.id));
+            }
+            Marks { vols }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = roots;
+            Marks::default()
+        }
+    }
+
+    /// The position for records on volume `dev` (0: none, the mtime rule decides).
+    pub fn ev(&self, dev: u64) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = dev;
+            self.id
+        }
+        #[cfg(windows)]
+        {
+            self.vols.get(&dev).map_or(0, |v| v.0)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = dev;
+            0
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn volume(&self, dev: u64) -> Option<u128> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self;
+            crate::fsevents::volume_uuid(dev)
+        }
+        #[cfg(windows)]
+        {
+            self.vols.get(&dev).map(|v| u128::from(v.1))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Table {
+    /// The journal's changes of the volumes of `roots` since the oldest record that can rely
+    /// on them; `None` when no volume can say.
+    fn replay(&self, dir: &Path, roots: &[PathBuf]) -> Option<History> {
+        // more changed folders than this: listing them one by one is no cheaper than a scan
+        const MAX_FOLDERS: usize = 200_000;
+        let saved = read_volumes(dir);
+        let (mut since, mut changed) = (HashMap::new(), HashMap::new());
+        for root in roots {
+            let Ok(e) = crate::fs::stat(root, crate::fs::Detail::Basic) else {
+                continue;
+            };
+            let dev = e.dev;
+            let Some(&(id, s)) = saved.get(&dev).filter(|_| !since.contains_key(&dev)) else {
+                continue;
+            };
+            // a journal deleted and created again has another id: nothing saved holds
+            let Ok(id) = u64::try_from(id) else { continue };
+            if crate::usn::query(root).is_none_or(|j| j.id != id) {
+                continue;
+            }
+            let Some(from) = self
+                .rows
+                .iter()
+                .filter(|r| r.dev == dev && r.ev > 0 && r.ev >= s)
+                .map(|r| r.ev)
+                .min()
+            else {
+                continue;
+            };
+            if let crate::usn::Changes::Folders(f) =
+                crate::usn::changes(root, id, from as i64, MAX_FOLDERS)
+            {
+                since.insert(dev, s);
+                for (folder, usn) in f {
+                    // +1: a change at the very position a scan started at is after it
+                    changed.insert((dev, folder), usn.max(0) as u64 + 1);
+                }
+            }
+        }
+        (!since.is_empty()).then_some(History { since, changed })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -534,13 +649,13 @@ pub fn read(dir: &Path) -> Table {
 /// finished (if not, nothing is saved). Few new records in a file that is not mostly
 /// superseded records are appended; otherwise the file is rewritten with only what is
 /// still fresh. Nothing is kept in memory afterwards.
-pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>) {
+pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>, marks: &Marks) {
     if found.is_empty() || std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let _writing = Writing::start(dir);
     // (dev, the scan's event id) of what is saved
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let found_devs: Vec<(u64, u64)> = {
         let mut v: Vec<(u64, u64)> = found.iter().map(|r| (r.dev, r.ev)).collect();
         v.sort_unstable();
@@ -592,9 +707,9 @@ pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>) {
                 let _ = std::fs::remove_file(&tmp);
             })
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if result.is_ok() {
-        store_volumes(dir, &found_devs);
+        store_volumes(dir, &found_devs, marks);
     }
     let _ = result;
     for older in [
@@ -607,13 +722,13 @@ pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>) {
     }
 }
 
-/// Notes each volume's event store UUID. A new one (or a first) vouches from the scan's
+/// Notes each volume's change log identity (macOS: event store UUID; Windows: journal id). A new one (or a first) vouches from the scan's
 /// event id only: older records on it keep the mtime rule.
-#[cfg(target_os = "macos")]
-fn store_volumes(dir: &Path, found: &[(u64, u64)]) {
+#[cfg(any(target_os = "macos", windows))]
+fn store_volumes(dir: &Path, found: &[(u64, u64)], marks: &Marks) {
     let mut vols = read_volumes(dir);
     for &(dev, ev) in found {
-        let Some(uuid) = crate::fsevents::volume_uuid(dev).filter(|_| ev > 0) else {
+        let Some(uuid) = marks.volume(dev).filter(|_| ev > 0) else {
             vols.remove(&dev);
             continue;
         };
@@ -655,9 +770,9 @@ mod tests {
     fn appended_records_win_and_round_trip() {
         let dir = std::env::temp_dir().join(format!("oc-dircache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        store(&dir, None, (1..=100).map(|i| rec(i, i)).collect());
+        store(&dir, None, (1..=100).map(|i| rec(i, i)).collect(), &Marks::default());
         let t = Arc::new(read(&dir));
-        store(&dir, Some(t), vec![rec(7, 7000)]); // few records: appended
+        store(&dir, Some(t), vec![rec(7, 7000)], &Marks::default()); // few records: appended
         let t = read(&dir);
         assert_eq!(t.len(), 100);
         let v = t.get((1, 7)).unwrap();

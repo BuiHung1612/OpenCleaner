@@ -18,6 +18,8 @@ pub mod walk;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
+pub(crate) use win::wide;
+#[cfg(windows)]
 mod win_mft;
 
 /// A temporary file name in `dir`, unique across processes (pid) and across jobs of this
@@ -91,6 +93,8 @@ pub struct Entry {
     /// A cloud file whose contents are not on this computer (OneDrive "online-only"):
     /// removing it frees nothing here, reading it would download it.
     pub online_only: bool,
+    /// A directory the listing says holds no entries at all (APFS only; false when unknown).
+    pub empty: bool,
 }
 
 impl Entry {
@@ -110,6 +114,7 @@ impl Entry {
             mount_point: false,
             error: None,
             online_only: false,
+            empty: false,
         }
     }
 

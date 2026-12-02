@@ -28,6 +28,13 @@ pub trait Visitor: Sync {
     /// Called for every entry of `dir` (which carries `tag`). For a directory, returning
     /// a tag walks into it with that tag; `None` skips it.
     fn entry(&self, dir: &Path, tag: u32, entry: &Entry) -> Option<u32>;
+    /// A subdirectory `entry` of `dir` that the listing says is empty, which `entry` has
+    /// just agreed to walk into (as tag `tag`): a visitor that accounts for it here, as it
+    /// would after reading it, returns true and it is not queued or read. The default
+    /// reads it.
+    fn empty(&self, _dir: &Path, _tag: u32, _entry: &Entry) -> bool {
+        false
+    }
     /// A directory (or an entry in it, under the directory tagged `tag`) could not be read.
     fn error(&self, path: &Path, tag: u32, err: io::Error);
     /// Before `dir` is read: a visitor that already knows it (from a cache) accounts for
@@ -46,12 +53,15 @@ pub trait Visitor: Sync {
     fn done(&self, _dir: &Path, _tag: u32) {}
 }
 
-/// Fast mode: scans take every core at normal priority. Off (the default), they leave a
-/// core or two free and run below interactive work, so the machine stays smooth.
+/// Fast mode: scans take every core at normal priority. Off (the default), they run below
+/// interactive work (and on a machine under 8 cores leave one free), so it stays smooth.
 pub static FAST: AtomicBool = AtomicBool::new(false);
 
-/// Worker threads: leave two cores free (one on small machines) unless fast. More threads
-/// were no faster (the time goes to the kernel reading directories).
+/// Worker threads: one per core from 8 cores up, one fewer below that, unless fast.
+/// Measured on an 8-core Mac (a Space Lens scan of ~110k folders, 2 runs each): 6 threads
+/// 5.4-5.7 s, 8 threads 5.0 s, 12-24 threads 4.9 s; the 99th-percentile wake-up delay of a
+/// probe thread was 0.6-0.8 ms at 6 threads, 0.8-2 ms at 8, 2-4 ms at 12 and 24-40 ms at 24.
+/// Not measured below 8 cores or on a cold disk.
 pub fn default_threads() -> usize {
     if let Some(n) = std::env::var("OC_THREADS")
         .ok()
@@ -70,7 +80,7 @@ fn threads_for_cores(cores: usize, fast: bool) -> usize {
         cores.clamp(4, 64)
     } else {
         cores
-            .saturating_sub(if cores >= 4 { 2 } else { 1 })
+            .saturating_sub(usize::from(cores < 8))
             .clamp(1, 48)
     }
 }
@@ -155,6 +165,7 @@ fn worker(
                 }
                 if let Some(sub_tag) = visitor.entry(&dir, tag, e)
                     && e.kind == Kind::Dir
+                    && !(e.empty && visitor.empty(&dir, sub_tag, e))
                 {
                     let seen = Seen {
                         dev: e.dev,
@@ -227,8 +238,8 @@ mod tests {
     use super::threads_for_cores;
 
     #[test]
-    fn normal_scans_leave_room_even_on_small_machines() {
-        for (cores, workers) in [(1, 1), (2, 1), (3, 2), (4, 2), (8, 6), (16, 14), (128, 48)] {
+    fn normal_scans_leave_a_core_free_below_eight_cores() {
+        for (cores, workers) in [(1, 1), (2, 1), (3, 2), (4, 3), (7, 6), (8, 8), (16, 16), (128, 48)] {
             assert_eq!(threads_for_cores(cores, false), workers);
             assert_eq!(threads_for_cores(cores, true), cores.clamp(4, 64));
         }

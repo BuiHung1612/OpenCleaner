@@ -24,6 +24,10 @@ const COMMON: attrgroup_t = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_FILEID;
 const DIR: attrgroup_t =
     libc::ATTR_DIR_LINKCOUNT | libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE;
+/// Asked for only on APFS (elsewhere counting a directory's entries can mean reading it):
+/// a directory that says 0 is not opened by a walk, which measured 7-14% faster on a
+/// Library with 20,000 empty folders of 109,000 (and no gain where few are empty).
+const DIR_COUNT: attrgroup_t = libc::ATTR_DIR_ENTRYCOUNT;
 const FILE: attrgroup_t =
     libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 // With FSOPT_ATTR_CMN_EXTENDED the fork group carries extended common attributes.
@@ -51,13 +55,13 @@ thread_local! {
     static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0; BUF_LEN]);
 }
 
-fn attr_list(detail: Detail, bulk: bool) -> libc::attrlist {
+fn attr_list(detail: Detail, bulk: bool, count: bool) -> libc::attrlist {
     libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
         commonattr: COMMON,
         volattr: 0,
-        dirattr: DIR,
+        dirattr: if count { DIR | DIR_COUNT } else { DIR },
         fileattr: FILE,
         forkattr: match (detail, bulk) {
             (Detail::Freed, true) => BULK_FREED,
@@ -70,6 +74,46 @@ fn attr_list(detail: Detail, bulk: bool) -> libc::attrlist {
 fn c_path(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Is the volume of the open directory `fd` APFS?
+fn is_apfs(fd: i32) -> bool {
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return false;
+    }
+    let name = st.f_fstypename.map(|c| c as u8);
+    name.starts_with(b"apfs\0")
+}
+
+unsafe extern "C" {
+    fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
+}
+
+thread_local! {
+    static DATALESS_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Listing must not download a cloud file or folder that is not on this Mac (Dropbox,
+/// OneDrive, iCloud…): by default the kernel asks the provider to materialize it, which can
+/// take seconds and fill the disk. With this thread policy (TN3150) such a read fails
+/// instead (EDEADLK), and the walk reports that part as partly measured. Set once per
+/// thread, for this thread only (a thread of the scan pool or the one asking for a stat).
+fn keep_dataless_offline() {
+    const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
+    const IOPOL_SCOPE_THREAD: i32 = 1;
+    const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1;
+    DATALESS_SET.with(|set| {
+        if !set.replace(true) {
+            unsafe {
+                setiopolicy_np(
+                    IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+                    IOPOL_SCOPE_THREAD,
+                    IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+                );
+            }
+        }
+    });
 }
 
 struct Fd(i32);
@@ -98,7 +142,8 @@ pub fn read_dir(
         return Err(io::Error::last_os_error());
     }
     let fd = Fd(fd);
-    let mut attrs = attr_list(detail, BULK);
+    keep_dataless_offline();
+    let mut attrs = attr_list(detail, BULK, is_apfs(fd.0));
     BUF.with(|buf| {
         let mut buf = buf.borrow_mut();
         let mut first = true;
@@ -163,7 +208,8 @@ pub fn read_dir(
 /// The entry for `path` itself (final symlink not followed).
 pub fn stat(path: &Path, detail: Detail) -> io::Result<Entry> {
     let c = c_path(path)?;
-    let mut attrs = attr_list(detail, false);
+    keep_dataless_offline();
+    let mut attrs = attr_list(detail, false, false);
     let mut buf = [0u8; 2048];
     let rc = unsafe {
         libc::getattrlist(
@@ -278,6 +324,9 @@ fn parse(e: &[u8]) -> Option<Entry> {
     if entry.kind == Kind::Dir {
         if dir & libc::ATTR_DIR_LINKCOUNT != 0 {
             entry.nlink = take32(&mut cur)?;
+        }
+        if dir & libc::ATTR_DIR_ENTRYCOUNT != 0 {
+            entry.empty = take32(&mut cur)? == 0;
         }
         if dir & libc::ATTR_DIR_MOUNTSTATUS != 0 {
             entry.mount_point = take32(&mut cur)? & libc::DIR_MNTSTATUS_MNTPOINT != 0;

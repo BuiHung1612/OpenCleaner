@@ -428,9 +428,10 @@ struct GlassSwitch: ToggleStyle {
                 }
                 .opacity(isEnabled ? 1 : 0.4)
                 .animation(reduceMotion ? nil : .spring(duration: 0.25), value: configuration.isOn)
-                .contentShape(Capsule())
-                .onTapGesture { configuration.isOn.toggle() }
         }
+        // the label toggles too, like a native switch; a disabled one ignores clicks
+        .contentShape(Rectangle())
+        .onTapGesture { if isEnabled { configuration.isOn.toggle() } }
         .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
     }
 }
@@ -609,6 +610,7 @@ struct PillStyle: ButtonStyle {
             .foregroundStyle(.white)
             .padding(.horizontal, 20)
             .frame(minWidth: 40, minHeight: 40)
+            .contentShape(.capsule)
             .glassEffect(.clear.tint(.white.opacity(configuration.isPressed ? 0.3 : 0.16)).interactive(), in: .capsule)
     }
 }
