@@ -90,28 +90,29 @@ impl Rec {
         self.names.push_str(name);
         self.subs.push((alloc, ino));
     }
-
-    /// Gives back the spare capacity of a finished record.
-    pub fn shrink(&mut self) {
-        self.names.shrink_to_fit();
-        self.subs.shrink_to_fit();
-        self.links.shrink_to_fit();
-    }
 }
 
-/// A row of the table: the record's numbers and where its parts are in the buffers.
+/// A row of the table: the record's numbers and where its parts are in the buffers. Kept
+/// small, as a whole disk has a million of them: `dev` is an index into `Table::devs`, the
+/// number of subdirectories is the number of names (`names` joined by NUL), and the
+/// numbers that cannot reach 2^32 are 32 bits.
 #[derive(Clone, Copy)]
 struct Row {
-    dev: u64,
     ino: u64,
     mtime: i64,
-    at: i64,
     ev: u64,
     bytes: u64,
-    files: u64,
-    names: (u32, u32),
-    subs: (u32, u32),
-    links: (u32, u32),
+    dev: u32,
+    at: u32,
+    files: u32,
+    /// start in `Table::names`, and its length
+    names: u32,
+    names_len: u32,
+    /// start in `Table::subs`
+    subs: u32,
+    /// start in `Table::links`, and the number of links
+    links: u32,
+    links_len: u32,
 }
 
 /// The records of a cache file, sorted by (dev, ino).
@@ -120,9 +121,17 @@ pub struct Table {
     /// records in the file, superseded and expired ones included
     read: usize,
     rows: Vec<Row>,
+    /// the volumes the rows are on
+    devs: Vec<u64>,
     names: String,
     subs: Vec<(u64, u64)>,
     links: Vec<(u64, u64, u64)>,
+}
+
+/// A table as one scan uses it: the records, shared by the scans that follow one another
+/// (`shared`), and what FSEvents says about them for this scan's roots.
+pub struct Cache {
+    table: Arc<Table>,
     /// Set once the FSEvents history is replayed (`None`: it cannot tell); until then
     /// the mtime rule decides
     pub history: OnceLock<Option<History>>,
@@ -165,62 +174,26 @@ impl View<'_> {
     }
 }
 
-impl Table {
-    fn push(&mut self, r: &Rec) {
-        let span = |start: usize, len: usize| (start as u32, len as u32);
-        self.rows.push(Row {
-            dev: r.dev,
-            ino: r.ino,
-            mtime: r.mtime,
-            at: r.at,
-            ev: r.ev,
-            bytes: r.bytes,
-            files: r.files,
-            names: span(self.names.len(), r.names.len()),
-            subs: span(self.subs.len(), r.subs.len()),
-            links: span(self.links.len(), r.links.len()),
-        });
-        self.names.push_str(&r.names);
-        self.subs.extend_from_slice(&r.subs);
-        self.links.extend_from_slice(&r.links);
-    }
-
-    fn view(&self, row: &Row) -> View<'_> {
-        let range = |(start, len): (u32, u32)| start as usize..(start + len) as usize;
-        View {
-            files: row.files,
-            bytes: row.bytes,
-            links: &self.links[range(row.links)],
-            mtime: row.mtime,
-            at: row.at,
-            ev: row.ev,
-            names: &self.names[range(row.names)],
-            subs: &self.subs[range(row.subs)],
+impl From<Vec<Rec>> for Table {
+    fn from(recs: Vec<Rec>) -> Table {
+        let mut t = Table::default();
+        for r in &recs {
+            t.push(r);
         }
+        t
     }
+}
 
-    fn rec(&self, row: &Row) -> Rec {
-        let v = self.view(row);
-        Rec {
-            dev: row.dev,
-            ino: row.ino,
-            mtime: row.mtime,
-            at: row.at,
-            ev: row.ev,
-            bytes: row.bytes,
-            files: row.files,
-            links: v.links.to_vec(),
-            names: v.names.to_owned(),
-            subs: v.subs.to_vec(),
-        }
+impl Cache {
+    pub fn new(table: Table) -> Arc<Cache> {
+        Arc::new(Cache {
+            table: Arc::new(table),
+            history: OnceLock::new(),
+        })
     }
 
     pub fn get(&self, key: (u64, u64)) -> Option<View<'_>> {
-        let i = self
-            .rows
-            .binary_search_by_key(&key, |r| (r.dev, r.ino))
-            .ok()?;
-        Some(self.view(&self.rows[i]))
+        self.table.get(key)
     }
 
     /// What FSEvents says about record `v` of directory `key` (whose `mtime` may be known):
@@ -236,18 +209,110 @@ impl Table {
             h.changed.get(&key).is_some_and(|&id| id > v.ev) || mtime.is_some_and(|m| m != v.mtime);
         Some(!changed && now - v.at < VOUCHED_AGE)
     }
+}
 
-    fn finish(mut self) -> Table {
-        // rows were pushed in file order (appended records last); a stable sort keeps that
-        // order among equal keys, and the last one of each key wins
+impl Table {
+    pub(crate) fn push(&mut self, r: &Rec) {
+        self.push_parts(&r.parts());
+    }
+
+    /// Adds a record; one the compact row cannot hold is left out (it is read again).
+    fn push_parts(&mut self, p: &Parts) {
+        let [dev, ino, mtime, at, ev, bytes, files] = p.nums;
+        let subs_ok = p.subs.len() == subs_in(p.names);
+        let small = |n: usize| u32::try_from(n).ok();
+        let (Some(files), Some(names), Some(names_len), Some(subs), Some(links), Some(links_len), true) = (
+            u32::try_from(files).ok(),
+            small(self.names.len()),
+            small(p.names.len()),
+            small(self.subs.len()),
+            small(self.links.len()),
+            small(p.links.len()),
+            subs_ok && self.names.len() + p.names.len() < u32::MAX as usize,
+        ) else {
+            return;
+        };
+        let dev = match self.devs.iter().position(|&d| d == dev) {
+            Some(i) => i,
+            None => {
+                self.devs.push(dev);
+                self.devs.len() - 1
+            }
+        };
+        self.rows.push(Row {
+            ino,
+            mtime: mtime as i64,
+            ev,
+            bytes,
+            dev: dev as u32,
+            at: (at as i64).clamp(0, i64::from(u32::MAX)) as u32,
+            files,
+            names,
+            names_len,
+            subs,
+            links,
+            links_len,
+        });
+        self.names.push_str(p.names);
+        self.subs.extend_from_slice(p.subs);
+        self.links.extend_from_slice(p.links);
+    }
+
+    fn dev(&self, r: &Row) -> u64 {
+        self.devs[r.dev as usize]
+    }
+
+    fn view(&self, row: &Row) -> View<'_> {
+        let names = &self.names[row.names as usize..(row.names + row.names_len) as usize];
+        let subs = row.subs as usize..row.subs as usize + subs_in(names);
+        let links = row.links as usize..(row.links + row.links_len) as usize;
+        View {
+            files: u64::from(row.files),
+            bytes: row.bytes,
+            links: &self.links[links],
+            mtime: row.mtime,
+            at: i64::from(row.at),
+            ev: row.ev,
+            names,
+            subs: &self.subs[subs],
+        }
+    }
+
+    pub fn get(&self, key: (u64, u64)) -> Option<View<'_>> {
+        let i = self
+            .rows
+            .binary_search_by_key(&key, |r| (self.devs[r.dev as usize], r.ino))
+            .ok()?;
+        Some(self.view(&self.rows[i]))
+    }
+
+    /// Sorts the rows by (dev, ino). They were pushed in file order (appended records
+    /// last); a stable sort keeps that order among equal keys, and the last one of each key
+    /// wins.
+    fn settle(&mut self) {
+        let devs = &self.devs;
         self.rows.reverse();
-        self.rows.sort_by_key(|r| (r.dev, r.ino));
-        self.rows.dedup_by_key(|r| (r.dev, r.ino));
+        self.rows.sort_by_key(|r| (devs[r.dev as usize], r.ino));
+        self.rows.dedup_by_key(|r| (devs[r.dev as usize], r.ino));
         self.rows.shrink_to_fit();
         self.names.shrink_to_fit();
         self.subs.shrink_to_fit();
         self.links.shrink_to_fit();
+    }
+
+    pub(crate) fn finish(mut self) -> Table {
+        self.settle();
         self
+    }
+
+    /// Adds the records of a scan just appended to the file, which supersede the same
+    /// directories' older ones.
+    fn absorb(&mut self, found: &Table) {
+        for r in &found.rows {
+            self.push_parts(&found.parts(r));
+        }
+        self.read += found.rows.len();
+        self.settle();
     }
 
     pub fn len(&self) -> usize {
@@ -256,6 +321,15 @@ impl Table {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+}
+
+/// Subdirectories in `names` (joined by NUL).
+fn subs_in(names: &str) -> usize {
+    if names.is_empty() {
+        0
+    } else {
+        names.bytes().filter(|&b| b == 0).count() + 1
     }
 }
 
@@ -288,7 +362,7 @@ fn writing() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
 }
 
 fn file(dir: &Path) -> PathBuf {
-    dir.join("space-dirs-v5.bin")
+    dir.join("space-dirs-v6.bin")
 }
 
 /// Per volume: dev, event store UUID, first event id records on it may rely on.
@@ -322,82 +396,139 @@ pub fn now() -> i64 {
 // MB; JSON took seconds to read). New records are appended; a later record of the same
 // directory wins; the file is rewritten when appends make up a large part of it.
 
-fn put(out: &mut impl Write, r: &Rec) -> std::io::Result<()> {
-    let nums = [
-        r.dev,
-        r.ino,
-        r.mtime as u64,
-        r.at as u64,
-        r.ev,
-        r.bytes,
-        r.files,
-    ];
-    for n in nums {
-        out.write_all(&n.to_le_bytes())?;
+/// A record's parts, borrowed: from a `Rec` or from a row of a `Table`.
+struct Parts<'a> {
+    nums: [u64; 7],
+    names: &'a str,
+    subs: &'a [(u64, u64)],
+    links: &'a [(u64, u64, u64)],
+}
+
+impl Rec {
+    fn parts(&self) -> Parts<'_> {
+        Parts {
+            nums: [
+                self.dev,
+                self.ino,
+                self.mtime as u64,
+                self.at as u64,
+                self.ev,
+                self.bytes,
+                self.files,
+            ],
+            names: &self.names,
+            subs: &self.subs,
+            links: &self.links,
+        }
+    }
+}
+
+impl Table {
+    fn parts(&self, r: &Row) -> Parts<'_> {
+        let v = self.view(r);
+        Parts {
+            nums: [
+                self.dev(r),
+                r.ino,
+                r.mtime as u64,
+                u64::from(r.at),
+                r.ev,
+                r.bytes,
+                u64::from(r.files),
+            ],
+            names: v.names,
+            subs: v.subs,
+            links: v.links,
+        }
+    }
+}
+
+/// LEB128: 7 bits per byte, so the small numbers of a record take a byte or two.
+fn varint(out: &mut impl Write, mut n: u64) -> std::io::Result<()> {
+    while n >= 0x80 {
+        out.write_all(&[n as u8 | 0x80])?;
+        n >>= 7;
+    }
+    out.write_all(&[n as u8])
+}
+
+fn unvarint(input: &mut impl Read, left: &mut u64) -> std::io::Result<u64> {
+    let (mut n, mut shift) = (0u64, 0);
+    loop {
+        let mut b = [0u8];
+        if *left == 0 || shift > 63 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        input.read_exact(&mut b)?;
+        *left -= 1;
+        n |= u64::from(b[0] & 0x7F) << shift;
+        if b[0] < 0x80 {
+            return Ok(n);
+        }
+        shift += 7;
+    }
+}
+
+fn put(out: &mut impl Write, r: &Parts) -> std::io::Result<()> {
+    for n in r.nums {
+        varint(out, n)?;
     }
     for n in [r.names.len(), r.subs.len(), r.links.len()] {
-        out.write_all(&(n as u32).to_le_bytes())?;
+        varint(out, n as u64)?;
     }
     out.write_all(r.names.as_bytes())?;
-    for &(a, i) in &r.subs {
-        for n in [a, i] {
-            out.write_all(&n.to_le_bytes())?;
-        }
+    for &(a, i) in r.subs {
+        varint(out, a)?;
+        varint(out, i)?;
     }
-    for &(d, i, a) in &r.links {
-        for n in [d, i, a] {
-            out.write_all(&n.to_le_bytes())?;
-        }
+    for &(d, i, a) in r.links {
+        varint(out, d)?;
+        varint(out, i)?;
+        varint(out, a)?;
     }
     Ok(())
 }
 
-fn u64s(input: &mut impl Read, n: usize) -> std::io::Result<Vec<u64>> {
-    let mut buf = vec![0u8; n * 8];
-    input.read_exact(&mut buf)?;
-    Ok(buf
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| u64::from_le_bytes(*c))
-        .collect())
-}
-
 /// One record, or an error at the end of the file or on a damaged record: a record cut
 /// short by a crash mid-append, or lengths that do not fit in the `left` bytes of the file
-/// (never trusted for an allocation).
-fn get(input: &mut impl Read, left: &mut u64) -> std::io::Result<Rec> {
-    const HEAD: u64 = 7 * 8 + 3 * 4;
+/// (never trusted for an allocation: every entry takes at least a byte).
+fn get(input: &mut impl Read, whole: &mut u64) -> std::io::Result<Rec> {
+    // `whole` is only used up by a record that is read entirely (a damaged tail is cut off
+    // where the last good record ended)
+    let mut rest = *whole;
+    let left = &mut rest;
     let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-    if *left < HEAD {
+    let mut nums = [0u64; 7];
+    for n in &mut nums {
+        *n = unvarint(input, left)?;
+    }
+    let (names_len, subs_len, links_len) = (
+        unvarint(input, left)?,
+        unvarint(input, left)?,
+        unvarint(input, left)?,
+    );
+    if names_len
+        .saturating_add(subs_len.saturating_mul(2))
+        .saturating_add(links_len.saturating_mul(3))
+        > *left
+    {
         return Err(bad());
     }
-    let nums = u64s(input, 7)?;
-    let mut lens = [0u8; 12];
-    input.read_exact(&mut lens)?;
-    let len = |i: usize| {
-        u64::from(u32::from_le_bytes(
-            lens[i * 4..i * 4 + 4].try_into().unwrap(),
-        ))
-    };
-    let body = len(0) + 16 * len(1) + 24 * len(2);
-    if body > *left - HEAD {
-        return Err(bad());
-    }
-    let mut names = vec![0u8; len(0) as usize];
+    let mut names = vec![0u8; names_len as usize];
     input.read_exact(&mut names)?;
-    let subs: Vec<(u64, u64)> = u64s(input, len(1) as usize * 2)?
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| (c[0], c[1]))
-        .collect();
-    let links = u64s(input, len(2) as usize * 3)?
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|c| (c[0], c[1], c[2]))
-        .collect();
+    *left -= names_len;
+    let mut subs = Vec::with_capacity(subs_len as usize);
+    for _ in 0..subs_len {
+        subs.push((unvarint(input, left)?, unvarint(input, left)?));
+    }
+    let mut links = Vec::with_capacity(links_len as usize);
+    for _ in 0..links_len {
+        links.push((
+            unvarint(input, left)?,
+            unvarint(input, left)?,
+            unvarint(input, left)?,
+        ));
+    }
     let names = String::from_utf8(names).map_err(|_| bad())?;
     let count = if subs.is_empty() {
         0
@@ -416,7 +547,7 @@ fn get(input: &mut impl Read, left: &mut u64) -> std::io::Result<Rec> {
     if count != subs.len() || !subs.is_empty() && !names.split('\0').all(plain) {
         return Err(bad());
     }
-    *left -= HEAD + body;
+    *whole = rest;
     Ok(Rec {
         dev: nums[0],
         ino: nums[1],
@@ -432,24 +563,114 @@ fn get(input: &mut impl Read, left: &mut u64) -> std::io::Result<Rec> {
 }
 
 use std::io::Read;
+use std::sync::atomic::Ordering;
 
-/// Reads the records kept in `dir` on another thread, then (macOS) replays the FSEvents
-/// history of `roots`: a small folder is listed before a whole-disk cache could be read,
-/// so the scan starts at once and uses the cache from the moment it is there, with the
-/// mtime rule until the history is in.
-pub fn load_in_background(dir: &Path, roots: Vec<PathBuf>) -> Arc<OnceLock<Arc<Table>>> {
+/// The last table read or saved in this process, kept for the scans that follow (opening
+/// folders one after another would read a whole-disk cache again and again, tens of MB
+/// each, and the allocator keeps what it gave back). Dropped after `IDLE`.
+struct Shared {
+    dir: PathBuf,
+    /// the file's length and modification time the table matches
+    file: Option<(u64, std::time::SystemTime)>,
+    table: Arc<Table>,
+    used: std::time::Instant,
+}
+
+const IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+
+static SHARED: std::sync::Mutex<Option<Shared>> = std::sync::Mutex::new(None);
+static REAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn shared_lock() -> std::sync::MutexGuard<'static, Option<Shared>> {
+    SHARED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn file_id(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(file(dir)).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// The shared table, if it is of `dir` and the file is as it left it.
+fn shared(dir: &Path) -> Option<Arc<Table>> {
+    let mut g = shared_lock();
+    let s = g.as_mut()?;
+    if s.dir != dir || s.file.is_none() || s.file != file_id(dir) {
+        return None;
+    }
+    s.used = std::time::Instant::now();
+    Some(s.table.clone())
+}
+
+/// Keeps `table`, which matches the file now, for the next scan.
+fn share(dir: &Path, table: Arc<Table>) {
+    let mut g = shared_lock();
+    *g = Some(Shared {
+        dir: dir.to_path_buf(),
+        file: file_id(dir),
+        table,
+        used: std::time::Instant::now(),
+    });
+    if !REAPER.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(IDLE / 3);
+                let mut g = shared_lock();
+                if g.as_ref().is_none_or(|s| s.used.elapsed() >= IDLE) {
+                    *g = None;
+                    REAPER.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Takes the shared table of `dir` away from the others (it will be changed); `None` if
+/// there is none or it is of another folder.
+fn take_shared(dir: &Path) -> Option<Arc<Table>> {
+    let mut g = shared_lock();
+    if g.as_ref()?.dir != dir {
+        return None;
+    }
+    g.take().map(|s| s.table)
+}
+
+/// Reads the records kept in `dir` on another thread (or takes the shared ones), then
+/// (macOS, Windows) replays the change history of `roots`: a small folder is listed before
+/// a whole-disk cache could be read, so the scan starts at once and uses the cache from the
+/// moment it is there, with the mtime rule until the history is in.
+pub fn load_in_background(dir: &Path, roots: Vec<PathBuf>) -> Arc<OnceLock<Arc<Cache>>> {
     let slot = Arc::new(OnceLock::new());
     let (dir, fill) = (dir.to_path_buf(), slot.clone());
     std::thread::spawn(move || {
         crate::fs::walk::background();
-        let table = Arc::new(read(&dir));
-        let _ = fill.set(table.clone());
+        // one table is read at a time, and a read nobody waits for any more (the scan is
+        // done and let go of the slot) is dropped
+        static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = READING.lock().unwrap_or_else(|p| p.into_inner());
+        let gone = || Arc::strong_count(&fill) == 1;
+        let table = match shared(&dir) {
+            Some(t) => t,
+            None => {
+                let Some(t) = read_until(&dir, &gone).filter(|_| !gone()) else {
+                    return;
+                };
+                let t = Arc::new(t);
+                share(&dir, t.clone());
+                t
+            }
+        };
+        let cache = Arc::new(Cache {
+            table,
+            history: OnceLock::new(),
+        });
+        let _ = fill.set(cache.clone());
         #[cfg(any(target_os = "macos", windows))]
-        let history = table.replay(&dir, &roots);
+        let history = cache.table.replay(&dir, &roots);
         #[cfg(not(any(target_os = "macos", windows)))]
         let history = None;
         drop(roots);
-        let _ = table.history.set(history);
+        let _ = cache.history.set(history);
     });
     slot
 }
@@ -480,8 +701,10 @@ impl Marks {
         {
             let mut vols = HashMap::new();
             for root in roots {
-                let (Ok(e), Some(j)) = (crate::fs::stat(root, crate::fs::Detail::Basic), crate::usn::query(root))
-                else {
+                let (Ok(e), Some(j)) = (
+                    crate::fs::stat(root, crate::fs::Detail::Basic),
+                    crate::usn::query(root),
+                ) else {
                     continue;
                 };
                 vols.entry(e.dev).or_insert((j.next.max(0) as u64, j.id));
@@ -552,7 +775,7 @@ impl Table {
             let Some(from) = self
                 .rows
                 .iter()
-                .filter(|r| r.dev == dev && r.ev > 0 && r.ev >= s)
+                .filter(|r| self.dev(r) == dev && r.ev > 0 && r.ev >= s)
                 .map(|r| r.ev)
                 .min()
             else {
@@ -592,7 +815,7 @@ impl Table {
         let from = self
             .rows
             .iter()
-            .filter(|r| r.ev > 0 && since.get(&r.dev).is_some_and(|&s| r.ev >= s))
+            .filter(|r| r.ev > 0 && since.get(&self.dev(r)).is_some_and(|&s| r.ev >= s))
             .map(|r| r.ev)
             .min()?;
         let events = crate::fsevents::changes(roots, from, &dir.join("space-dirs-v5.sync"))?;
@@ -615,6 +838,11 @@ impl Table {
 
 /// The records kept in `dir`.
 pub fn read(dir: &Path) -> Table {
+    read_until(dir, &|| false).unwrap_or_default()
+}
+
+/// `read`, given up (`None`) as soon as `stop` says nobody waits for the records any more.
+fn read_until(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Table> {
     let now = now();
     let mut table = Table::default();
     if let Ok(f) = std::fs::File::open(file(dir)) {
@@ -622,6 +850,9 @@ pub fn read(dir: &Path) -> Table {
         let mut left = size;
         let mut input = std::io::BufReader::with_capacity(1 << 20, f);
         while left > 0 {
+            if table.read % 4096 == 0 && stop() {
+                return None;
+            }
             let Ok(r) = get(&mut input, &mut left) else {
                 // damaged tail (a crash mid-append): cut it off, so appends land after
                 // the last good record instead of behind the damage. Not while a store of
@@ -643,14 +874,16 @@ pub fn read(dir: &Path) -> Table {
             }
         }
     }
-    table.finish()
+    Some(table.finish())
 }
 
 /// Saves the records of a scan. `old` is the cache as read for that scan, if the read
 /// finished (if not, nothing is saved). Few new records in a file that is not mostly
 /// superseded records are appended; otherwise the file is rewritten with only what is
-/// still fresh. Nothing is kept in memory afterwards.
-pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>, marks: &Marks) {
+/// still fresh. The table that matches the file afterwards is kept for the next scan.
+pub fn store(dir: &Path, old: Option<Arc<Cache>>, found: impl Into<Table>, marks: &Marks) {
+    // rows packed as the scan pushed them; `finish` sorts them by (dev, ino)
+    let mut found: Table = found.into().finish();
     if found.is_empty() || std::fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -658,7 +891,7 @@ pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>, marks: &Marks
     // (dev, the scan's event id) of what is saved
     #[cfg(any(target_os = "macos", windows))]
     let found_devs: Vec<(u64, u64)> = {
-        let mut v: Vec<(u64, u64)> = found.iter().map(|r| (r.dev, r.ev)).collect();
+        let mut v: Vec<(u64, u64)> = found.rows.iter().map(|r| (found.dev(r), r.ev)).collect();
         v.sort_unstable();
         v.dedup_by_key(|d| d.0);
         v
@@ -669,45 +902,74 @@ pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>, marks: &Marks
         // with it, and a quick scan's few folders are not worth it
         None if path.exists() => return,
         None => false,
-        Some(t) => found.len() * 4 < t.rows.len() && t.read < t.rows.len() * 2,
+        Some(c) => {
+            let t = &c.table;
+            found.rows.len() * 4 < t.rows.len() && t.read < t.rows.len() * 2
+        }
     };
+    // the table of the file as rewritten
+    let mut rewritten: Option<Table> = None;
     let result = if appending {
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .and_then(|f| {
                 let mut out = std::io::BufWriter::new(f);
-                found.iter().try_for_each(|r| put(&mut out, r))?;
+                found
+                    .rows
+                    .iter()
+                    .try_for_each(|r| put(&mut out, &found.parts(r)))?;
                 out.flush()
             })
     } else {
         let now = now();
-        let mut found = found;
-        found.sort_unstable_by_key(|r| (r.dev, r.ino));
+        // what the file keeps of the old records: those this scan did not read again
+        let keep: Vec<usize> = old.as_ref().map_or_else(Vec::new, |c| {
+            (0..c.table.rows.len())
+                .filter(|&i| {
+                    let row = &c.table.rows[i];
+                    found.get((c.table.dev(row), row.ino)).is_none() && now - i64::from(row.at) < KEPT
+                })
+                .collect()
+        });
+        let mut merged = std::mem::take(&mut found);
+        if let Some(c) = &old {
+            for i in keep {
+                merged.push_parts(&c.table.parts(&c.table.rows[i]));
+            }
+        }
+        merged.read = merged.rows.len();
+        merged.settle();
         let tmp = crate::fs::tmp_path(dir, "space-dirs");
         let written = (|| -> std::io::Result<()> {
             let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            for r in &found {
-                put(&mut out, r)?;
-            }
-            if let Some(old) = &old {
-                for row in &old.rows {
-                    let replaced = found
-                        .binary_search_by_key(&(row.dev, row.ino), |r| (r.dev, r.ino))
-                        .is_ok();
-                    if !replaced && now - row.at < KEPT {
-                        put(&mut out, &old.rec(row))?;
-                    }
-                }
+            for r in &merged.rows {
+                put(&mut out, &merged.parts(r))?;
             }
             out.flush()
         })();
+        rewritten = Some(merged);
         written
             .and_then(|()| std::fs::rename(&tmp, &path))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })
     };
+    // the shared table follows the file (changed in place when no scan holds it)
+    if result.is_err() {
+        drop(take_shared(dir));
+    } else if let Some(merged) = rewritten {
+        share(dir, Arc::new(merged));
+    } else {
+        let mine = take_shared(dir);
+        drop(old);
+        if let Some(mut table) = mine
+            && let Some(t) = Arc::get_mut(&mut table)
+        {
+            t.absorb(&found);
+            share(dir, table);
+        }
+    }
     #[cfg(any(target_os = "macos", windows))]
     if result.is_ok() {
         store_volumes(dir, &found_devs, marks);
@@ -718,6 +980,7 @@ pub fn store(dir: &Path, old: Option<Arc<Table>>, found: Vec<Rec>, marks: &Marks
         "space-dirs-v2.json",
         "space-dirs-v3.jsonl",
         "space-dirs-v4.bin",
+        "space-dirs-v5.bin",
     ] {
         let _ = std::fs::remove_file(dir.join(older));
     }
@@ -771,8 +1034,13 @@ mod tests {
     fn appended_records_win_and_round_trip() {
         let dir = std::env::temp_dir().join(format!("oc-dircache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        store(&dir, None, (1..=100).map(|i| rec(i, i)).collect(), &Marks::default());
-        let t = Arc::new(read(&dir));
+        store(
+            &dir,
+            None,
+            (1..=100).map(|i| rec(i, i)).collect::<Vec<_>>(),
+            &Marks::default(),
+        );
+        let t = Cache::new(read(&dir));
         store(&dir, Some(t), vec![rec(7, 7000)], &Marks::default()); // few records: appended
         let t = read(&dir);
         assert_eq!(t.len(), 100);
@@ -811,14 +1079,27 @@ mod tests {
             let mut r = rec(1, 1);
             r.add_dir(bad, 1, 2);
             let mut bytes = Vec::new();
-            put(&mut bytes, &r).unwrap();
+            put(&mut bytes, &r.parts()).unwrap();
             let mut left = bytes.len() as u64;
             assert!(get(&mut bytes.as_slice(), &mut left).is_err(), "{bad}");
         }
         let mut bytes = Vec::new();
-        put(&mut bytes, &rec(1, 1)).unwrap();
+        put(&mut bytes, &rec(1, 1).parts()).unwrap();
         let mut left = bytes.len() as u64;
         assert!(get(&mut bytes.as_slice(), &mut left).is_ok());
+    }
+
+    #[test]
+    fn a_table_takes_in_a_later_scan_and_keeps_rows_small() {
+        assert_eq!(std::mem::size_of::<Row>(), 64);
+        let mut t = Table::from(vec![rec(1, 1), rec(2, 2)]).finish();
+        t.absorb(&Table::from(vec![rec(2, 20), rec(3, 3)]).finish());
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.get((1, 2)).unwrap().bytes, 20, "the later record wins");
+        assert_eq!(t.get((1, 3)).unwrap().bytes, 3);
+        let v = t.get((1, 2)).unwrap();
+        assert_eq!(v.dirs().count(), 2);
+        assert!(t.get((2, 2)).is_none());
     }
 
     /// Records read at event 42 on volume 1, then FSEvents history in various states.
@@ -831,10 +1112,13 @@ mod tests {
         let mut old = rec(9, 1);
         old.at -= VOUCHED_AGE;
         t.push(&old);
-        let mut t = t.finish();
+        let mut t = Cache {
+            table: Arc::new(t.finish()),
+            history: OnceLock::new(),
+        };
         let now = now();
-        let ask = |t: &Table, ino| t.vouched((1, ino), &t.get((1, ino)).unwrap(), None, now);
-        let with = |t: &mut Table, since: u64, changed: &[((u64, u64), u64)]| {
+        let ask = |t: &Cache, ino| t.vouched((1, ino), &t.get((1, ino)).unwrap(), None, now);
+        let with = |t: &mut Cache, since: u64, changed: &[((u64, u64), u64)]| {
             t.history = OnceLock::new();
             let _ = t.history.set(Some(History {
                 since: HashMap::from([(1, since)]),

@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.20
+
+- macOS: the Full Disk Access check works on current macOS (it looked for a file newer systems no longer have, so it always said "Not allowed"). With access granted, Space Lens no longer offers "Grant Access…" and says some system folders are off limits (they need administrator rights).
+- macOS Space Lens: an offline cloud folder (Google Drive, iCloud…) no longer marks Home as partly measured.
+- Space Lens uses much less memory when you open folder after folder: the directory cache is kept and updated between scans (and let go after 90 seconds idle) instead of being read again each time, rows and the cache file are smaller (the file is about half the size). The first scan after updating is a full one.
+
 ## 0.3.19
 
 - Fixes the Windows test that blocked 0.3.18: repeat scans now see a file that grew in place through the NTFS journal.

@@ -83,10 +83,17 @@ struct PermissionsSettings: View {
         }
     }
 
-    /// The TCC database opens only with Full Disk Access (reading it is all this does).
+    /// Full Disk Access is on when a folder macOS protects can be listed. The user TCC
+    /// database used to serve as the probe, but newer macOS no longer has that file.
     static func hasFullDiskAccess() -> Bool {
-        let tcc = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let probes = ["Library/Safari", "Library/Mail", "Library/Messages", "Library/Suggestions",
+                      "Library/Cookies", "Library/HomeKit"].map { home.appendingPathComponent($0) }
+            + [URL(fileURLWithPath: "/Library/Application Support/com.apple.TCC")]
+        if probes.contains(where: { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) != nil }) {
+            return true
+        }
+        let tcc = home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
         guard let handle = try? FileHandle(forReadingFrom: tcc) else { return false }
         try? handle.close()
         return true

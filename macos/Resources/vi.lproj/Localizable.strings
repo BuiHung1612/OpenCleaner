@@ -107,6 +107,7 @@
 "macOS frees this when it needs room. Includes %lld local Time Machine snapshots." = "macOS tự giải phóng phần này khi cần chỗ. Gồm %lld bản chụp Time Machine cục bộ.";
 "macOS frees this when it needs room: local snapshots, caches and iCloud copies." = "macOS tự giải phóng phần này khi cần chỗ: bản chụp cục bộ, bộ nhớ đệm và bản sao iCloud.";
 "Not in any folder above: other volumes of the disk, and what could not be read." = "Không nằm trong thư mục nào ở trên: các volume khác của ổ đĩa và phần không đọc được.";
+"Partly measured: some system folders are off limits" = "Đo được một phần: một số thư mục hệ thống bị khoá";
 "Partly measured: some folders can't be read" = "Đo được một phần: một số thư mục không đọc được";
 "Private data" = "Dữ liệu hệ thống riêng";
 "Optional software" = "Phần mềm tùy chọn";

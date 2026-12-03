@@ -555,7 +555,7 @@ struct SpaceLensPage: View {
                             Text("Some folders could not be read fully; sizes are at least this big.")
                                 .font(.app(12)).foregroundStyle(.dim)
                                 .multilineTextAlignment(.center)
-                            if model.entries.contains(where: \.denied) {
+                            if model.entries.contains(where: \.denied), !PermissionsSettings.hasFullDiskAccess() {
                                 // Full Disk Access is the user's to give, in System Settings
                                 Button(String(localized: "Grant Access…"), action: openFullDiskAccess).buttonStyle(.pill)
                             }
@@ -709,7 +709,10 @@ struct EntryRow: View {
                 } else if entry.cleanable {
                     Text("Safe to clean").font(.app(12)).foregroundStyle(Color.ok)
                 } else if entry.denied {
-                    Text("Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
+                    // with Full Disk Access what is left needs administrator rights
+                    Text(PermissionsSettings.hasFullDiskAccess()
+                         ? "Partly measured: some system folders are off limits"
+                         : "Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
                 } else if entry.scanStatus == "partial" {
                     Text("Partly measured").font(.app(12)).foregroundStyle(.dim)
                 }

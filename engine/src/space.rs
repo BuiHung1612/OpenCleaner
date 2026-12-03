@@ -195,7 +195,9 @@ fn measure(
             .collect(),
     };
     // before anything is read: changes after these positions are replayed by the next scan
-    let marks = cache.map_or_else(dircache::Marks::default, |_| dircache::Marks::start(&watched));
+    let marks = cache.map_or_else(dircache::Marks::default, |_| {
+        dircache::Marks::start(&watched)
+    });
     let mut sizer = PartSizer {
         left: parts
             .iter()
@@ -203,7 +205,7 @@ fn measure(
             .collect(),
         cache: cache.map(|c| dircache::load_in_background(c, watched)),
         marks,
-        found: Mutex::new(Vec::new()),
+        found: Mutex::new(dircache::Table::default()),
         now: dircache::now(),
         sizes: parts.iter().map(|p| AtomicU64::new(p.fixed)).collect(),
         files: parts
@@ -310,7 +312,8 @@ fn measure(
 fn mark_cleanable(entries: &mut [Item]) {
     let names: std::collections::HashSet<String> = entries.iter().map(|e| e.name.clone()).collect();
     for e in entries.iter_mut().filter(|e| e.is_dir) {
-        e.cleanable = crate::cleanable::is_cleanable(&e.path, &e.name, e.size, |m| names.contains(m));
+        e.cleanable =
+            crate::cleanable::is_cleanable(&e.path, &e.name, e.size, |m| names.contains(m));
     }
 }
 
@@ -485,21 +488,31 @@ mod merge_tests {
 
     #[test]
     fn small_files_become_one_row_and_nothing_is_lost() {
-        let mut v: Vec<Item> = (0..1000u64).map(|i| item(format!("f{i}"), i, false)).collect();
+        let mut v: Vec<Item> = (0..1000u64)
+            .map(|i| item(format!("f{i}"), i, false))
+            .collect();
         v.push(item("dir".into(), 1, true)); // a folder is never merged, however small
         sort(&mut v);
         let total: u64 = v.iter().map(|e| e.size).sum();
         merge_small(Path::new("/x"), &mut v);
-        assert_eq!(v.iter().filter(|e| !e.is_dir && !e.rest).count(), FILES_KEPT);
+        assert_eq!(
+            v.iter().filter(|e| !e.is_dir && !e.rest).count(),
+            FILES_KEPT
+        );
         assert!(v.iter().any(|e| e.is_dir));
         let rest = v.iter().find(|e| e.rest).unwrap();
-        assert_eq!((rest.files, rest.selectable, rest.is_dir), (700, false, false));
+        assert_eq!(
+            (rest.files, rest.selectable, rest.is_dir),
+            (700, false, false)
+        );
         assert_eq!(v.iter().map(|e| e.size).sum::<u64>(), total);
         // the biggest file is still listed, and the order stays largest first
         assert!(v.iter().any(|e| e.size == 999 && !e.rest));
         assert!(v.windows(2).all(|w| w[0].size >= w[1].size));
         // few files: untouched
-        let mut few: Vec<Item> = (0..FILES_KEPT as u64).map(|i| item(format!("f{i}"), i, false)).collect();
+        let mut few: Vec<Item> = (0..FILES_KEPT as u64)
+            .map(|i| item(format!("f{i}"), i, false))
+            .collect();
         merge_small(Path::new("/x"), &mut few);
         assert!(few.iter().all(|e| !e.rest));
     }
@@ -519,9 +532,9 @@ struct PartSizer {
     /// directories of each part queued or being read; 0: the part is fully sized
     left: Vec<AtomicU64>,
     /// The cache, once its background read is done (until then folders are read as usual)
-    cache: Option<Arc<std::sync::OnceLock<Arc<dircache::Table>>>>,
+    cache: Option<Arc<std::sync::OnceLock<Arc<dircache::Cache>>>>,
     /// directories read in this scan, for the cache
-    found: Mutex<Vec<Rec>>,
+    found: Mutex<dircache::Table>,
     now: i64,
     /// FSEvents id at the start of the scan (0: none)
     marks: dircache::Marks,
@@ -685,7 +698,7 @@ impl Visitor for PartSizer {
         self.left[tag as usize].fetch_sub(1, Ordering::Relaxed);
         // modified in the last seconds: it could change again within the same mtime
         if self.cache.is_some() && e.ino != 0 && e.mtime + 2 <= self.now {
-            self.found.lock().unwrap().push(Rec {
+            self.found.lock().unwrap().push(&Rec {
                 dev: e.dev,
                 ino: e.ino,
                 mtime: e.mtime,
@@ -699,7 +712,11 @@ impl Visitor for PartSizer {
 
     fn error(&self, path: &Path, tag: u32, err: io::Error) {
         self.note(|r| *r = None);
-        if err.kind() == io::ErrorKind::NotFound {
+        // EDEADLK: a cloud file or folder that is not on this Mac (see `keep_dataless_offline`);
+        // it takes no space here, so leaving it out loses nothing
+        if err.kind() == io::ErrorKind::NotFound
+            || (cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EDEADLK))
+        {
             return;
         }
         self.partial[tag as usize].store(true, Ordering::Relaxed);
@@ -718,9 +735,7 @@ impl Visitor for PartSizer {
             // modified in the last seconds: it could change again within the same mtime
             && rec.mtime + 2 <= self.now
         {
-            let mut rec = rec;
-            rec.shrink();
-            self.found.lock().unwrap().push(rec);
+            self.found.lock().unwrap().push(&rec);
         }
     }
 }
