@@ -341,7 +341,7 @@ fn merge_small(dir: &Path, entries: &mut Vec<Item>) {
     if entries.iter().filter(|e| !e.is_dir).count() < FILES_KEPT + MERGE_MIN {
         return;
     }
-    let (mut kept, mut size, mut files, mut partial) = (0, 0u64, 0u64, false);
+    let (mut kept, mut size, mut files, mut partial, mut denied) = (0, 0u64, 0u64, false, false);
     entries.retain(|e| {
         if e.is_dir {
             return true;
@@ -353,6 +353,7 @@ fn merge_small(dir: &Path, entries: &mut Vec<Item>) {
         size += e.size;
         files += e.files;
         partial |= e.scan_status == "partial";
+        denied |= e.denied;
         false
     });
     entries.push(Item {
@@ -365,7 +366,7 @@ fn merge_small(dir: &Path, entries: &mut Vec<Item>) {
         selectable: false,
         rest: true,
         cleanable: false,
-        denied: false,
+        denied,
     });
     sort(entries);
 }

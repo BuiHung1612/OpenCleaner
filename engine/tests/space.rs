@@ -20,8 +20,8 @@ fn list(dir: &Path, cache: Option<&Path>) -> Listing {
 }
 
 /// The directory cache gives the same sizes as a full walk and sees entries added. A file
-/// growing in place in an unchanged directory is seen through FSEvents (macOS) and missed
-/// with the mtime rule alone (the documented trade-off elsewhere).
+/// growing in place in an unchanged directory is seen through FSEvents (macOS) or the NTFS
+/// USN journal (Windows) and missed with the mtime rule alone (the trade-off elsewhere).
 #[test]
 fn dir_cache_reuses_unchanged_directories() {
     let t = TempDir::new();
@@ -47,7 +47,7 @@ fn dir_cache_reuses_unchanged_directories() {
     // nothing changed: the same sizes (on macOS from records FSEvents vouches for)
     assert_eq!(sizes(&list(&root, Some(&cache))), sizes(&full));
 
-    // grows in place: a/3's mtime does not change. FSEvents reports it (macOS); with the
+    // grows in place: a/3's mtime does not change. FSEvents (macOS) or the USN journal (Windows) reports it; with the
     // mtime rule alone the cached size stays
     std::fs::OpenOptions::new()
         .append(true)
@@ -58,7 +58,7 @@ fn dir_cache_reuses_unchanged_directories() {
     let grown = sizes(&list(&root, None));
     assert_ne!(grown, sizes(&full));
     let cached = sizes(&list(&root, Some(&cache)));
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         assert_eq!(cached, grown);
     } else {
         assert_eq!(cached, sizes(&full));

@@ -7,7 +7,8 @@
 //!
 //! 1. FSEvents (macOS) or the NTFS change journal (Windows, `usn.rs`, no administrator
 //!    rights needed; it names the changed folders by file id, so no stat is needed to
-//!    map them, and a window of `VOUCHED_AGE` applies). The text below is about FSEvents. A scan notes the event id at its start in every record it writes,
+//!    map them, and a window of `VOUCHED_AGE` applies).
+//!    On FSEvents, a scan notes the event id at its start in every record it writes,
 //!    and each volume's event store UUID in a side file. The next scan replays the history
 //!    of its roots since the oldest such id (`fsevents.rs`) and stats each directory the
 //!    events name. FSEvents reports any change to a directory's entries, a file written in
@@ -51,7 +52,7 @@ pub const MAX_AGE: i64 = 3600;
 ///
 /// Windows: shorter, as NTFS posts the changes of a file that is still open only when it
 /// closes (`usn.rs`), so a growing log or database can look unchanged for a while.
-pub const VOUCHED_AGE: i64 = if cfg!(windows) { 6 * 3600 } else { 24 * 3600 };
+pub const VOUCHED_AGE: i64 = if cfg!(windows) { 3600 } else { 24 * 3600 };
 /// Seconds a record is kept in the file.
 const KEPT: i64 = if cfg!(any(target_os = "macos", windows)) {
     VOUCHED_AGE

@@ -115,11 +115,15 @@ enum DiskRemainder {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in done.signal() }
         guard (try? p.run()) != nil else { return 0 }
-        if done.wait(timeout: .now() + 3) == .timedOut { p.terminate(); return 0 }
-        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // read to the end first (a full pipe would block the child); terminate on timeout
+        let timer = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        timer.cancel()
+        p.waitUntilExit()
+        guard p.terminationReason == .exit else { return 0 }
+        let text = String(data: data, encoding: .utf8) ?? ""
         return text.split(separator: "\n").filter { $0.hasPrefix("com.apple.TimeMachine.") }.count
     }
 

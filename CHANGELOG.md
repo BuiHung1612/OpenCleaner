@@ -2,6 +2,13 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.19
+
+- Fixes the Windows test that blocked 0.3.18: repeat scans now see a file that grew in place through the NTFS journal.
+- Windows: a folder the journal calls unchanged is trusted for 1 hour instead of 6 (NTFS posts the changes of open files only when they close).
+- macOS: the "do not download cloud files" scan policy no longer sticks to the thread that asks for a single stat.
+- macOS Space Lens: "smaller files" keeps the "can't read" flag, and the Time Machine snapshot count can no longer stall on long output.
+
 ## 0.3.18
 
 - macOS: buttons, switches and the search field now react to a click anywhere on them, not only on their icon or text. The tick circles in Space Lens and the small chevron and minus buttons have a larger target.

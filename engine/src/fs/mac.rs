@@ -98,7 +98,7 @@ thread_local! {
 /// OneDrive, iCloud…): by default the kernel asks the provider to materialize it, which can
 /// take seconds and fill the disk. With this thread policy (TN3150) such a read fails
 /// instead (EDEADLK), and the walk reports that part as partly measured. Set once per
-/// thread, for this thread only (a thread of the scan pool or the one asking for a stat).
+/// thread of the scan pool only (`read_dir`); `stat` leaves the caller's policy alone.
 fn keep_dataless_offline() {
     const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
     const IOPOL_SCOPE_THREAD: i32 = 1;
@@ -208,7 +208,6 @@ pub fn read_dir(
 /// The entry for `path` itself (final symlink not followed).
 pub fn stat(path: &Path, detail: Detail) -> io::Result<Entry> {
     let c = c_path(path)?;
-    keep_dataless_offline();
     let mut attrs = attr_list(detail, false, false);
     let mut buf = [0u8; 2048];
     let rc = unsafe {
