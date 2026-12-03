@@ -715,7 +715,7 @@ impl Visitor for PartSizer {
         // EDEADLK: a cloud file or folder that is not on this Mac (see `keep_dataless_offline`);
         // it takes no space here, so leaving it out loses nothing
         if err.kind() == io::ErrorKind::NotFound
-            || (cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EDEADLK))
+            || offline_cloud(&err)
         {
             return;
         }
@@ -738,6 +738,17 @@ impl Visitor for PartSizer {
             self.found.lock().unwrap().push(&rec);
         }
     }
+}
+
+/// `EDEADLK`: what a read of a cloud file that is not on this Mac fails with.
+fn offline_cloud(err: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    return err.raw_os_error() == Some(libc::EDEADLK);
+    #[cfg(not(target_os = "macos"))]
+    return {
+        let _ = err;
+        false
+    };
 }
 
 #[cfg(target_os = "macos")]
