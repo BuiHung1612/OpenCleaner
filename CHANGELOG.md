@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.24
+
+- `oce mcp`: the system junk scan no longer hands the agent its plan id (the other tools already held it back). No tool could use it, but it contradicted the read-only promise: nothing an agent receives can be used to remove anything.
+- `oce mcp`: `space_lens` answers are much shorter. Empty folders are left out and only the 40 biggest entries are listed (`top` and `min_mib` change that); `omitted` says how many entries and bytes were left out.
+
 ## 0.3.23
 
 - New: `oce mcp`, a read-only server for AI agents (Model Context Protocol). An agent can look at your disk (Space Lens, large old files, project junk, installers, duplicates, developer tools, processes…) and propose what could go, with reasons and a confidence for each. No tool removes or changes anything: acting on a proposal stays with you, in the app.

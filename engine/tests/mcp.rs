@@ -83,3 +83,11 @@ fn pick_lists_carry_no_plan_id() {
     assert!(!is_error, "{v}");
     assert!(v["items"].is_array() && v.get("plan").is_none(), "{v}");
 }
+
+/// The system junk scan also stores a plan; its id must not reach the agent either.
+#[test]
+fn system_junk_scan_carries_no_plan_id() {
+    let (is_error, v) = call("scan_system_junk", json!({}));
+    assert!(!is_error, "{v}");
+    assert!(v["groups"].is_array() && v.get("plan").is_none(), "{v}");
+}

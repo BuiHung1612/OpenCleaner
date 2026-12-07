@@ -25,8 +25,10 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "space_lens",
-            "What takes the room: the children of `path` by size, biggest first (omit `path` for the startup disk overview).",
-            json!({"path": {"type": "string"}}),
+            "What takes the room: the children of `path` by size, biggest first (omit `path` for the startup disk overview). Empty entries are left out and only the `top` biggest are listed; `omitted` says what else there is.",
+            json!({"path": {"type": "string"},
+                   "top": {"type": "integer", "description": "entries to list, default 40"},
+                   "min_mib": {"type": "integer", "description": "leave out entries smaller than this, default 0 (empty ones only)"}}),
         ),
         (
             "measure_paths",
@@ -155,12 +157,26 @@ fn cap(v: &mut Value, key: &str) {
     }
 }
 
+/// The biggest `top` entries of a listing with at least `min_bytes` (an empty entry never
+/// counts), and in `omitted` how many were left out and how many bytes they hold.
+fn trim_entries(v: &mut Value, top: usize, min_bytes: u64) {
+    let size = |e: &Value| e["size"].as_u64().unwrap_or(0);
+    let Some(a) = v["entries"].as_array_mut() else {
+        return;
+    };
+    let (before, bytes_before) = (a.len(), a.iter().map(size).sum::<u64>());
+    a.retain(|e| size(e) >= min_bytes.max(1));
+    a.sort_by_key(|e| std::cmp::Reverse(size(e)));
+    a.truncate(top);
+    let left = before - a.len();
+    if left > 0 {
+        let kept = a.iter().map(size).sum::<u64>();
+        v["omitted"] = json!({"entries": left, "bytes": bytes_before - kept});
+    }
+}
+
 fn picks(req: Value) -> Result<Value, String> {
     let mut v = last(&run(req)?, "picks")?;
-    // a plan id would be a handle for removing: the agent gets the list only
-    if let Some(o) = v.as_object_mut() {
-        o.remove("plan");
-    }
     cap(&mut v, "items");
     Ok(v)
 }
@@ -287,7 +303,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "disk_status" => quick(json!({"op": "status", "skip_trash": true})),
         "space_lens" => {
             let mut v = last(&run(with("space", &["path"]))?, "space")?;
-            cap(&mut v, "entries");
+            let top = args["top"].as_u64().map_or(40, |n| n as usize);
+            trim_entries(&mut v, top, args["min_mib"].as_u64().unwrap_or(0) << 20);
             Ok(v)
         }
         "measure_paths" => {
@@ -357,6 +374,8 @@ pub fn handle(line: &str) -> Option<String> {
                 Ok(mut v) => {
                     if let Some(o) = v.as_object_mut() {
                         o.remove("event");
+                        // a plan id is the handle a removal would need: the agent never gets one
+                        o.remove("plan");
                     }
                     (v.to_string(), false)
                 }
@@ -407,5 +426,23 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(r.contains("90 days") && r.contains("Trash"), "{r}");
+    }
+
+    #[test]
+    fn listings_are_trimmed_to_the_biggest_without_losing_the_count() {
+        let entry = |n: u64| json!({"name": n.to_string(), "size": n << 20});
+        let mut v = json!({"entries": [entry(0), entry(5), entry(0), entry(9), entry(1)]});
+        trim_entries(&mut v, 2, 0);
+        assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(v["entries"][0]["size"], 9u64 << 20);
+        // three left out: the two empty ones and the 1 MiB one
+        assert_eq!(v["omitted"], json!({"entries": 3, "bytes": 1u64 << 20}));
+        let mut all = json!({"entries": [entry(5), entry(9)]});
+        trim_entries(&mut all, 40, 0);
+        assert!(all.get("omitted").is_none());
+        let mut floor = json!({"entries": [entry(5), entry(9), entry(1)]});
+        trim_entries(&mut floor, 40, 4 << 20);
+        assert_eq!(floor["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(floor["omitted"]["entries"], 1);
     }
 }
