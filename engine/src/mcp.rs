@@ -284,12 +284,29 @@ fn candidates(args: &Value) -> Result<Value, String> {
     }))
 }
 
+/// `~` and `~/x` mean the home folder (an agent writes paths that way; the engine does not).
+fn tilde(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+            match (home, s.strip_prefix('~')) {
+                (Ok(h), Some(rest)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                    json!(format!("{}{rest}", h.trim_end_matches(['/', '\\'])))
+                }
+                _ => v.clone(),
+            }
+        }
+        Value::Array(a) => Value::Array(a.iter().map(tilde).collect()),
+        _ => v.clone(),
+    }
+}
+
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     let given = |keys: &[&str]| {
         let mut o = serde_json::Map::new();
         for k in keys {
             if !args[*k].is_null() {
-                o.insert((*k).into(), args[*k].clone());
+                o.insert((*k).into(), tilde(&args[*k]));
             }
         }
         o
@@ -408,6 +425,21 @@ pub fn serve() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilde_means_home() {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
+        let h = home.trim_end_matches(['/', '\\']);
+        assert_eq!(tilde(&json!("~")), json!(h));
+        assert_eq!(tilde(&json!("~/x")), json!(format!("{h}/x")));
+        assert_eq!(
+            tilde(&json!(["~/a", "/b", "~user/c"])),
+            json!([format!("{h}/a"), "/b", "~user/c"])
+        );
+        assert_eq!(tilde(&json!(5)), json!(5));
+    }
 
     fn pick(flags: &[&str], preselect: bool, action: &str) -> Value {
         json!({"path": "/p/node_modules", "group": "~/p", "bytes": 5, "detail": "npm packages",

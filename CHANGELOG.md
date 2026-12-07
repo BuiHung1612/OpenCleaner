@@ -2,6 +2,10 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.25
+
+- `oce mcp`: paths starting with `~` (`~`, `~/Library`) now mean the home folder in every tool. Before, `space_lens` and `measure_paths` answered "No such file or directory" for them.
+
 ## 0.3.24
 
 - `oce mcp`: the system junk scan no longer hands the agent its plan id (the other tools already held it back). No tool could use it, but it contradicted the read-only promise: nothing an agent receives can be used to remove anything.
