@@ -2,6 +2,10 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.22
+
+- Space Lens shows results sooner: `node_modules` and `target` folders (often most of the files in a developer's folder) are measured last, in the background, so the other folders finish first and the rest fills in as they complete. The scan takes as long as before, and the sizes are the same.
+
 ## 0.3.21
 
 - Fixes the Windows build of 0.3.20 (no other change).

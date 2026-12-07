@@ -217,6 +217,8 @@ fn measure(
         links,
         skip,
         errors: Mutex::new(Vec::new()),
+        defer: AtomicBool::new(true),
+        late: Mutex::new(Vec::new()),
     };
     if AWAIT_CACHE.load(Ordering::Relaxed)
         && let Some(slot) = &sizer.cache
@@ -278,13 +280,12 @@ fn measure(
     std::thread::scope(|scope| {
         let walker = scope.spawn(|| {
             walk::background();
-            walk::walk_tagged(
-                roots,
-                walk::default_threads(),
-                Detail::Basic,
-                cancel,
-                &sizer,
-            )
+            let threads = walk::default_threads();
+            walk::walk_tagged(roots, threads, Detail::Basic, cancel, &sizer);
+            // the deferred folders, into the same rows (`left` still counts them)
+            sizer.defer.store(false, Ordering::Relaxed);
+            let late = std::mem::take(&mut *sizer.late.lock().unwrap());
+            walk::walk_tagged(late, threads, Detail::Basic, cancel, &sizer);
         });
         let mut last = Instant::now();
         while !walker.is_finished() {
@@ -547,6 +548,11 @@ struct PartSizer {
     /// directories that are parts of their own, by parent
     skip: HashMap<PathBuf, Vec<OsString>>,
     errors: Mutex<Vec<String>>,
+    /// First pass: `node_modules` and `target` (about two thirds of the files of a
+    /// developer's folder) are not entered but listed in `late`, and read once everything
+    /// else is sized, so the rest of the listing appears first.
+    defer: AtomicBool,
+    late: Mutex<Vec<(PathBuf, u32)>>,
 }
 
 impl PartSizer {
@@ -668,6 +674,12 @@ impl Visitor for PartSizer {
                 }
                 self.sizes[i].fetch_add(e.alloc, Ordering::Relaxed);
                 self.left[i].fetch_add(1, Ordering::Relaxed);
+                if self.defer.load(Ordering::Relaxed)
+                    && (e.name == "node_modules" || e.name == "target")
+                {
+                    self.late.lock().unwrap().push((dir.join(&e.name), tag));
+                    return None;
+                }
                 Some(tag)
             }
             _ => {

@@ -88,3 +88,18 @@ fn progress_marks_children_scanning_or_complete() {
     assert!(l.entries.iter().all(|e| e.scan_status == "complete"));
     assert!(seen.iter().all(|s| *s == "scanning" || *s == "complete"));
 }
+
+/// `node_modules` and `target` are sized after the rest, into the same rows: nothing is
+/// lost, also when they sit deep or inside each other.
+#[test]
+fn deferred_folders_are_still_counted() {
+    let t = TempDir::new();
+    write(&t.path().join("p/src/a.bin"), 5000);
+    write(&t.path().join("p/node_modules/m/b.bin"), 7000);
+    write(&t.path().join("p/node_modules/m/target/c.bin"), 9000);
+    write(&t.path().join("q/x/target/d.bin"), 11000);
+    let l = list(t.path(), None);
+    let files: u64 = l.entries.iter().map(|e| e.files).sum();
+    assert_eq!(files, 4);
+    assert!(l.entries.iter().all(|e| e.scan_status == "complete" && e.size >= 5000));
+}

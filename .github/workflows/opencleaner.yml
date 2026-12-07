@@ -1,11 +1,12 @@
 name: OpenCleaner
 
 on:
-  # main and release tags only: other branches are built through their pull request
+  # a release tag builds and publishes; nothing else on a push (a branch is built through its
+  # pull request, a push to main not at all)
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
+    paths-ignore: ['site/**', 'design/**', 'packaging/**', '**.md', 'LICENSE']
   workflow_dispatch:
 
 # a newer push to the same branch or PR replaces the run in progress
@@ -15,6 +16,11 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # CI builds once from a clean checkout: incremental data is never reused, only stored
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
 
 jobs:
   # the Rust engine on both platforms it ships on
@@ -26,7 +32,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      # macOS: the registry only. engine/target was 1.6 GB, nearly all of it the engine's own
+      # debug and test binaries (rebuilt every run: its sources changed), and restoring and
+      # saving it took 80 s of a 240 s job; the few dependencies build from scratch in ~15 s.
+      # Windows keeps the target directory (115 MB, quick to restore).
       - uses: actions/cache@v6
+        if: runner.os == 'macOS'
+        with:
+          path: ~/.cargo/registry
+          key: cargo-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/cache@v6
+        if: runner.os == 'Windows'
         with:
           path: |
             ~/.cargo/registry
