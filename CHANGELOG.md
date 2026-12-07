@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.23
+
+- New: `oce mcp`, a read-only server for AI agents (Model Context Protocol). An agent can look at your disk (Space Lens, large old files, project junk, installers, duplicates, developer tools, processes…) and propose what could go, with reasons and a confidence for each. No tool removes or changes anything: acting on a proposal stays with you, in the app.
+- `oce mcp install` sets it up in the agents found on the machine (Claude Code, Codex, Gemini CLI, Claude Desktop) and `oce mcp uninstall` takes it out. Releases now include `oce` for macOS (`oce-macos`, universal) and Windows (`oce-windows.exe`). On macOS one line does it all: `curl -fsSL https://raw.githubusercontent.com/BuiHung1612/OpenCleaner/main/install.sh | sh -s -- --mcp-only`.
+
 ## 0.3.22
 
 - Space Lens shows results sooner: `node_modules` and `target` folders (often most of the files in a developer's folder) are measured last, in the background, so the other folders finish first and the rest fills in as they complete. The scan takes as long as before, and the sizes are the same.

@@ -49,12 +49,37 @@ The Windows app is one executable: native Win32 painted with GDI+ (the same grad
 - **Release:** bump `VERSION`, commit, then push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. CI checks the tag matches `VERSION`, then creates a GitHub Release with `OpenCleaner.dmg` and `OpenCleaner.exe`.
 - **Signing (optional, recommended):** run `macos/make-signing-cert.sh` once to create the fixed self-signed identity "OpenCleaner Code Signing", then `macos/make-signing-cert.sh --secrets OWNER/REPO` to upload `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` and `MACOS_SIGN_ID`. A fixed signature keeps Full Disk Access granted across updates; ad-hoc builds lose it every release. It does not remove the first-launch Gatekeeper prompt (right-click → Open); that needs a Developer ID and notarization, not set up yet. Back up `~/.opencleaner-signing`: losing it means users grant access again once.
 
+## AI agents (MCP)
+
+`oce mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server (stdio) that lets an AI agent look at your disk, find what could go and explain it. It is **read-only**: no tool removes, trashes or changes anything, and results carry no handle that would let a later call do so. Acting on a proposal stays with you, in the app.
+
+**macOS**, one line (downloads `oce` to `~/.opencleaner/bin` and registers it; `--mcp` instead of `--mcp-only` installs the app too):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BuiHung1612/OpenCleaner/main/install.sh | sh -s -- --mcp-only
+```
+
+**Windows:** download `oce-windows.exe` from [Releases](https://github.com/BuiHung1612/OpenCleaner/releases), put it where it can stay (agents remember its path), and run `oce-windows.exe mcp install`.
+
+Or from source, on either system:
+
+```sh
+cd engine && cargo build --release --bin oce
+target/release/oce mcp install      # registers it in the agents found here (--dry-run: only say what it would do)
+target/release/oce mcp uninstall    # takes it out again
+```
+
+`install` sets up Claude Code and Codex through their own `mcp add`, and Gemini CLI and Claude Desktop by adding one `opencleaner` entry to their JSON config (a copy is kept as `<file>.opencleaner.bak`; a file that is not plain JSON is left alone). Run it again after moving the `oce` binary. Restart the agent afterwards.
+
+Tools: `disk_status`, `space_lens`, `measure_paths`, `scan_system_junk`, `find_project_junk`, `find_large_old`, `find_duplicates`, `find_installers`, `find_home_items`, `developer_tools`, `processes`, `installed_apps`, `cleanup_history`, and `cleanup_candidates` (project junk, large old files and installers in one list, each with a confidence from simple engine signals and the reasons).
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `engine/src/fs/` | Bulk directory reading (`getattrlistbulk` on macOS, `FileIdBothDirectoryInfo` on Windows, readdir+lstat elsewhere) and the parallel tagged walker |
 | `engine/src/size.rs` | du-compatible allocated sizes and "freed" sizes (APFS private size, hard links counted only when all links are inside) |
+| `engine/src/mcp.rs`, `mcp_setup.rs` | `oce mcp`: the read-only agent server, and `oce mcp install` for the agents found on the machine |
 | `engine/src/space.rs`, `status.rs` | Space Lens listings and the Dashboard reading |
 | `engine/rules/<platform>.toml` | **Cleaning rules as data**: where junk lives, which app owns it, how old it must be, what is preselected |
 | `engine/src/clean.rs`, `rules.rs` | System Junk: scan → plan (nothing removed) → execute |

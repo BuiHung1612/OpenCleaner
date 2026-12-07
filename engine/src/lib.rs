@@ -21,6 +21,8 @@ pub mod guard;
 pub mod hogs;
 pub mod ledger;
 pub mod maintenance;
+pub mod mcp;
+pub mod mcp_setup;
 pub mod mft;
 pub mod picks;
 pub mod procs;

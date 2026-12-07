@@ -65,6 +65,16 @@ jobs:
         run: |
           cargo build --release --bin oce
           python3 bench/bench.py target/release/oce "$RUNNER_TEMP/oc-bench"
+      # the command-line tool (`oce mcp install` sets up the AI agent server), shipped on its own
+      - name: Build oce (Windows)
+        if: runner.os == 'Windows'
+        working-directory: engine
+        run: cargo build --release --bin oce
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: oce-windows
+          path: engine/target/release/oce.exe
 
   # the Windows app: native UI (Win32 + GDI+) on the same engine
   windows-app:
@@ -259,6 +269,22 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           engine/build-lib.sh --universal
 
+      # the command-line tool, universal and signed like the app (ad-hoc without a certificate)
+      - name: Build oce (universal)
+        working-directory: engine
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --bin oce --target $t
+          done
+          lipo -create target/aarch64-apple-darwin/release/oce target/x86_64-apple-darwin/release/oce -output "$RUNNER_TEMP/oce-macos"
+          codesign --force --sign "${SIGN_ID:--}" "$RUNNER_TEMP/oce-macos"
+          codesign --verify --strict "$RUNNER_TEMP/oce-macos"
+          lipo -info "$RUNNER_TEMP/oce-macos"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oce-macos
+          path: ${{ runner.temp }}/oce-macos
+
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 
@@ -293,7 +319,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      # only the two apps (the smoke-test screenshots are another artifact)
+      # the two apps and the two `oce` tools (the smoke-test screenshots are another artifact)
       - uses: actions/download-artifact@v8
         with:
           name: OpenCleaner-macos
@@ -302,6 +328,16 @@ jobs:
         with:
           name: OpenCleaner-windows
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: oce-macos
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: oce-windows
+          path: dist
+      - name: Name the tools by platform
+        run: mv dist/oce.exe dist/oce-windows.exe
       # Homebrew cask and winget manifests for this release, attached as assets (submitted by hand: packaging/README.md)
       - name: Render package manifests
         run: |
@@ -313,7 +349,7 @@ jobs:
           for f in packaging/winget/*.yaml; do render "$f" "${WIN^^}"; done
           # every placeholder of ours filled ({{appdir}} in the cask is Homebrew's own token)
           ! grep -lE '\{\{(VERSION|SHA256)\}\}' dist/opencleaner.rb dist/*.yaml
-      # dist/ holds OpenCleaner.dmg and OpenCleaner.exe from the macos and windows-app jobs, and the manifests
+      # dist/ holds OpenCleaner.dmg, OpenCleaner.exe, oce-macos and oce-windows.exe, and the manifests
       # notes: this version's section of CHANGELOG.md, then GitHub's changelog link
       - run: |
           awk -v v="## ${GITHUB_REF_NAME#v}" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md

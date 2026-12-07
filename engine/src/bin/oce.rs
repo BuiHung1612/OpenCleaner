@@ -125,13 +125,36 @@ fn main() -> ExitCode {
             oc_engine::api::run(&args[1], &cancel, &mut |event| println!("{event}"));
             ExitCode::SUCCESS
         }
+        // read-only tools for AI agents over stdio (src/mcp.rs)
+        Some("mcp") => match args.get(1).map(String::as_str) {
+            None => {
+                oc_engine::mcp::serve();
+                ExitCode::SUCCESS
+            }
+            // one command to register it in the agents found here (src/mcp_setup.rs)
+            Some(cmd @ ("install" | "uninstall")) if args.len() <= 3 => {
+                let dry = args.get(2).is_some_and(|a| a == "--dry-run");
+                if args.len() == 3 && !dry {
+                    eprintln!("usage: oce mcp [install | uninstall] [--dry-run]");
+                    return ExitCode::from(2);
+                }
+                match oc_engine::mcp_setup::setup(cmd == "uninstall", dry) {
+                    0 => ExitCode::SUCCESS,
+                    _ => ExitCode::FAILURE,
+                }
+            }
+            _ => {
+                eprintln!("usage: oce mcp [install | uninstall] [--dry-run]");
+                ExitCode::from(2)
+            }
+        },
         Some("call") if args.len() == 2 => {
             println!("{}", oc_engine::api::call(&args[1]));
             ExitCode::SUCCESS
         }
         _ => {
             eprintln!(
-                "usage: oce version | oce size [--freed] [--all-volumes] [--json] PATH... | oce hogs [--json] | oce quit [--force] PID | oce call JSON | oce run JSON"
+                "usage: oce version | oce size [--freed] [--all-volumes] [--json] PATH... | oce hogs [--json] | oce quit [--force] PID | oce call JSON | oce run JSON | oce mcp [install | uninstall] [--dry-run]"
             );
             ExitCode::from(2)
         }
