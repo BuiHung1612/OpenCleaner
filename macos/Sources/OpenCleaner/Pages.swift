@@ -309,7 +309,13 @@ func openFullDiskAccess() {
 extension View {
     /// Makes a card open its detail; buttons inside it keep their own clicks.
     func opens(_ action: @escaping () -> Void) -> some View {
-        contentShape(Rectangle()).onTapGesture(perform: action).accessibilityAddTraits(.isButton)
+        contentShape(Rectangle())
+            .onTapGesture(perform: action)
+            .focusable()
+            .onKeyPress(.return) { action(); return .handled }
+            .onKeyPress(.space) { action(); return .handled }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, action)
     }
 }
 
