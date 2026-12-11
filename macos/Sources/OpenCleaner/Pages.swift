@@ -56,8 +56,9 @@ struct DashboardPage: View {
                 if let error = stream.error { ErrorBanner(message: error) { stream.refresh() } }
 
                 GlassEffectContainer(spacing: 16) {
-                    // exactly the four tiles, sharing the width (adaptive columns left an empty fifth slot)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 4), spacing: 16) {
+                    // exactly the four tiles, sharing the width and one height (adaptive columns left
+                    // an empty fifth slot; a lazy grid let each tile keep its own height)
+                    Grid(horizontalSpacing: 16, verticalSpacing: 16) { GridRow {
                         Tile(replay: stream.replay, title: String(localized: "CPU"), icon: "cpu", value: percent(s.cpu.usage.double), fraction: (s.cpu.usage.double ?? 0) / 100,
                              detail: Self.load(s.cpu)) { Sparkline(values: stream.history[.cpu], max: 100) }
                             .opens { detail = .cpu }
@@ -72,31 +73,25 @@ struct DashboardPage: View {
                         }
                             .opens { detail = .disk }
                         trashTile(s.trash_size.double).opens { detail = .trash }
-                    }
+                    } }
                 }
 
-                HStack(alignment: .top, spacing: 16) {
-                    detailPanel(String(localized: "CPU details"), Self.cpuRows(s.cpu))
-                    detailPanel(String(localized: "Memory details"), Self.memoryRows(s.memory))
+                // one row: both cards take the height of the taller one
+                Grid(horizontalSpacing: 16, verticalSpacing: 16) {
+                    GridRow {
+                        detailPanel(String(localized: "CPU details"), Self.cpuRows(s.cpu))
+                        detailPanel(String(localized: "Memory details"), Self.memoryRows(s.memory))
+                    }
                 }
 
                 let tips = Self.suggestions(status: s, junkBytes: junk.phase == .review ? junk.selectedBytes : nil,
                                             devtoolsBytes: devtools.reclaimable)
                 if !tips.isEmpty { suggestions(tips) }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Top processes").font(.app(15, weight: .semibold))
-                    ForEach(Array(s.top_processes.array.prefix(6).enumerated()), id: \.offset) { _, p in
-                        HStack {
-                            Text(verbatim: p.name.string ?? "?").lineLimit(1)
-                            Spacer()
-                            Text(verbatim: "\(percent(p.cpu.double)) CPU · \(memBytes(p.memory_bytes.double))").monospacedDigit().foregroundStyle(.dim)
-                        }
-                        .font(.app(13))
-                    }
-                }
-                .padding(20)
-                .glassPanel()
+                // apps, not processes: Chrome's helpers add up, and a long helper name no longer
+                // cuts off (the system limits process names to 32 characters)
+                appsPanel(String(localized: "Top apps"),
+                          s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array, limit: 6)
             }
             .padding(.horizontal, Layout.side).padding(.bottom, 32)
         }
@@ -267,7 +262,7 @@ struct DashboardPage: View {
                 }
             }
             .padding(20)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .glassPanel()
         }
     }
@@ -336,7 +331,8 @@ struct Tile<Accessory: View>: View {
             if let detail { Text(verbatim: detail).font(.app(13)).foregroundStyle(.dim) }
             accessory
         }
-        .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(minHeight: 120)
         .padding(18)
         .glassPanel()
         .accessibilityElement(children: .combine)

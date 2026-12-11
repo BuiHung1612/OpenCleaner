@@ -45,7 +45,7 @@ struct Sparkline: View {
                 }
             }
             .chartXAxis(.hidden).chartYAxis(.hidden)
-            .chartXScale(domain: 0...(StatusHistory.capacity - 1))
+            .chartXScale(domain: 0...Swift.max(1, values.count - 1))
             .chartYScale(domain: 0...(max ?? Swift.max(values.max() ?? 1, 1)))
             .frame(height: 28)
             .accessibilityHidden(true)
@@ -69,7 +69,18 @@ struct HistoryChart: View {
     var body: some View {
         if lines.contains(where: { $0.values.count >= 2 }) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(verbatim: title).font(.app(15, weight: .semibold))
+                HStack(spacing: 14) {
+                    Text(verbatim: title).font(.app(15, weight: .semibold))
+                    Spacer()
+                    if lines.count > 1 {
+                        ForEach(lines) { line in
+                            HStack(spacing: 5) {
+                                Circle().fill(line.color).frame(width: 8, height: 8).accessibilityHidden(true)
+                                Text(verbatim: line.name).font(.app(12)).foregroundStyle(.dim)
+                            }
+                        }
+                    }
+                }
                 Chart {
                     ForEach(lines) { line in
                         ForEach(Array(line.values.enumerated()), id: \.offset) { i, v in
@@ -79,14 +90,14 @@ struct HistoryChart: View {
                     }
                 }
                 .chartForegroundStyleScale(domain: lines.map(\.name), range: lines.map(\.color))
-                .chartLegend(lines.count > 1 ? .automatic : .hidden)
+                .chartLegend(.hidden)
                 .chartXAxis(.hidden)
-                .chartXScale(domain: 0...(StatusHistory.capacity - 1))
+                .chartXScale(domain: 0...Swift.max(1, (lines.map(\.values.count).max() ?? 0) - 1))
                 .chartYScale(domain: 0...(max ?? Swift.max(lines.flatMap(\.values).max() ?? 1, 1)))
                 .chartYAxis {
                     AxisMarks(position: .leading) { v in
                         AxisGridLine().foregroundStyle(.white.opacity(0.1))
-                        AxisValueLabel { if let d = v.as(Double.self) { Text(verbatim: format(d)).font(.app(11)) } }
+                        AxisValueLabel { if let d = v.as(Double.self) { Text(verbatim: format(d)).font(.app(11)).foregroundStyle(.dim) } }
                     }
                 }
                 .frame(height: 120)
@@ -215,6 +226,27 @@ extension DashboardPage {
     private static func perSecond(_ n: Double?) -> String { n.map { "\(bytes($0))/s" } ?? "—" }
     private static func pages(_ n: Double?) -> String? { n.map { "\(Int($0.rounded())) / s" } }
 
+    /// The card's headline under the title, so the page says where things stand at a glance.
+    static func summary(_ kind: Kind, _ s: JSON) -> String {
+        let disk = rootDisk(s)
+        let parts: [String?] = switch kind {
+        case .cpu: [percent(s.cpu.usage.double), load(s.cpu)]
+        case .memory: [percent(s.memory.used_percent.double), "\(memBytes(s.memory.used.double)) / \(memBytes(s.memory.total.double))"]
+        case .disk: [percent(disk.used_percent.double), String(localized: "\(bytes(disk.total.double.flatMap { t in disk.used.double.map { t - $0 } })) free")]
+        case .trash: [s.trash_size.double.map { $0 == 0 ? String(localized: "Empty") : bytes($0) }]
+        }
+        return parts.compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func symbol(_ kind: Kind) -> String {
+        switch kind {
+        case .cpu: "cpu"
+        case .memory: "memorychip"
+        case .disk: "internaldrive"
+        case .trash: "trash"
+        }
+    }
+
     static func title(_ kind: Kind) -> String {
         switch kind {
         case .cpu: String(localized: "CPU")
@@ -228,9 +260,13 @@ extension DashboardPage {
         let s = stream.snapshot
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Button { detail = nil } label: { Label(String(localized: "Dashboard"), systemImage: "chevron.left") }
-                    .buttonStyle(.plain).font(.app(13)).foregroundStyle(.dim)
-                Text(verbatim: Self.title(kind)).font(.app(28, weight: .bold))
+                PageHeader(art: "dashboard", symbol: Self.symbol(kind), title: Self.title(kind), status: Self.summary(kind, s)) {
+                    // the same Back button as Space Lens
+                    Button { detail = nil } label: { Label(String(localized: "Back"), systemImage: "chevron.left").labelStyle(.iconOnly) }
+                        .buttonStyle(.pill)
+                        .help(String(localized: "Back"))
+                        .keyboardShortcut("[", modifiers: .command)
+                }
                 switch kind {
                 case .cpu: cpuPage(s)
                 case .memory: memoryPage(s)
@@ -240,7 +276,7 @@ extension DashboardPage {
                     Button(String(localized: "Open Trash"), action: openTrash).buttonStyle(.pill)
                 }
             }
-            .padding(.horizontal, Layout.side).padding(.bottom, 32).padding(.top, 20)
+            .padding(.horizontal, Layout.side).padding(.bottom, 32)
         }
         .scrollIndicators(.never)
     }
@@ -364,6 +400,16 @@ extension DashboardPage {
             return rows
         }()
         detailPanel(String(localized: "Details"), rows)
+        // the notes explain the rows just above them
+        if disk.purgeable.double != nil {
+            Text("Purgeable space is counted as available by macOS and is freed automatically when needed, so it is not added to Free above.")
+                .font(.app(12)).foregroundStyle(.dim)
+        }
+        if let n = snapshots, n > 0 {
+            // there is no tool for Time Machine snapshots: say plainly what the app can and cannot do
+            Text("Local Time Machine snapshots are kept by macOS, and OpenCleaner cannot delete them. macOS removes them by itself after about a day, or sooner when the disk runs low. The number shown is a count, not a size, and Space Lens does not list their space.")
+                .font(.app(12)).foregroundStyle(.dim)
+        }
         HistoryChart(title: String(localized: "Disk throughput"), lines: [
             .init(name: String(localized: "Read"), values: stream.history[.read], color: Color(hex: "#4FC3F7")),
             .init(name: String(localized: "Write"), values: stream.history[.write], color: .warn),
@@ -371,15 +417,6 @@ extension DashboardPage {
         HStack {
             Button(String(localized: "Open Space Lens")) { Automation.shared.openModule = .spaceLens }.buttonStyle(.pill)
             Button(String(localized: "Clean junk")) { Automation.shared.openModule = .tool("clean") }.buttonStyle(.pill)
-        }
-        if let n = snapshots, n > 0 {
-            // there is no tool for Time Machine snapshots: say plainly what the app can and cannot do
-            Text("Local Time Machine snapshots are kept by macOS, and OpenCleaner cannot delete them. macOS removes them by itself after about a day, or sooner when the disk runs low. The number shown is a count, not a size, and Space Lens does not list their space.")
-                .font(.app(12)).foregroundStyle(.dim)
-        }
-        if disk.purgeable.double != nil {
-            Text("Purgeable space is counted as available by macOS and is freed automatically when needed, so it is not added to Free above.")
-                .font(.app(12)).foregroundStyle(.dim)
         }
         networkPanel(s.network)
         batteryPanel(s.battery)
@@ -423,11 +460,11 @@ extension DashboardPage {
         }
     }
 
-    @ViewBuilder private func appsPanel(_ title: String, _ apps: [JSON]) -> some View {
+    @ViewBuilder func appsPanel(_ title: String, _ apps: [JSON], limit: Int = 8) -> some View {
         if !apps.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: title).font(.app(15, weight: .semibold))
-                ForEach(Array(apps.prefix(8).enumerated()), id: \.offset) { _, p in
+                ForEach(Array(apps.prefix(limit).enumerated()), id: \.offset) { _, p in
                     HStack {
                         let n = Int(p.processes.double ?? 1)
                         Text(verbatim: (p.name.string ?? "?") + (n > 1 ? " ×\(n)" : "")).lineLimit(1)

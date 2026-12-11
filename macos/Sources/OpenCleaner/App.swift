@@ -24,11 +24,13 @@ struct OpenCleanerApp: App {
         }
     }
 
-    /// Tall enough for the whole sidebar where the screen allows (880), no wider than the
-    /// pages use (1280), centered; at least 1080 x 720 where the screen has room.
+    /// Tall enough for the whole Dashboard where the screen allows (1000; it needs about 950),
+    /// no wider than the pages use (1280), centered; never more than 92 % of the screen's
+    /// height (a 13" Mac keeps its Dock and menu bar clear); at least 1080 x 720 where the
+    /// screen has room.
     static func fitted(_ screen: CGRect) -> CGRect {
         let w = max(min(screen.width * 0.8, 1280), min(1080, screen.width))
-        let h = max(min(screen.height * 0.9, 880), min(720, screen.height))
+        let h = max(min(screen.height * 0.92, 1000), min(720, screen.height))
         return CGRect(x: screen.midX - w / 2, y: screen.midY - h / 2, width: w, height: h)
     }
 
@@ -39,9 +41,10 @@ struct OpenCleanerApp: App {
                 // main screen again: put it back where it was (a screen gone since: left alone)
                 .background(WindowProbe { window in
                     // once: forget the size saved by earlier versions (a fixed 1080 x 720, then
-                    // 0.3.4's 1600 x 1100)
-                    if !UserDefaults.standard.bool(forKey: "windowFitsScreen2") {
-                        UserDefaults.standard.set(true, forKey: "windowFitsScreen2")
+                    // 0.3.4's 1600 x 1100, then 0.3.28's 880-high default, too short for the
+                    // richer Dashboard)
+                    if !UserDefaults.standard.bool(forKey: "windowFitsScreen3") {
+                        UserDefaults.standard.set(true, forKey: "windowFitsScreen3")
                         UserDefaults.standard.removeObject(forKey: "NSWindow Frame main")
                         if let screen = window.screen ?? NSScreen.main {
                             window.setFrame(Self.fitted(screen.visibleFrame), display: true)

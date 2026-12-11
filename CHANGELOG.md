@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.29
+
+- Dashboard: the detail pages have the same Back button as Space Lens (and ⌘[) and show the card's headline under the title. Charts have a readable legend and axis labels, the four cards and the CPU/Memory detail cards share one height, and Top processes became Top apps (Chrome's helpers add up, long names no longer cut off).
+- The window opens taller (up to 1000 pt, never more than 92 % of the screen) so the whole Dashboard shows without scrolling. The saved window size is reset once to apply it.
+
 ## 0.3.28
 
 - Dashboard: the CPU, Memory, Disk and Trash cards open a detail page, and the CPU, Memory and Disk cards show a short history chart.
