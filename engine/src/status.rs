@@ -28,6 +28,8 @@ pub struct Status {
     pub battery: Option<Battery>,
     /// Top 8 apps by memory, processes grouped by app bundle
     pub top_apps: Vec<App>,
+    /// The busiest apps by CPU (`top_apps` is ordered by memory)
+    pub top_apps_cpu: Vec<App>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -141,6 +143,7 @@ pub struct Process {
 }
 
 /// What a reading compares against.
+#[derive(Clone)]
 struct Sample {
     at: Instant,
     cpu: platform::CpuTicks,
@@ -176,6 +179,9 @@ pub fn read(include_trash: bool) -> Status {
     }
     let prev = last.take().unwrap();
     let now = sample();
+    // Release the lock before anything slow (tmutil, diskutil): other readers must not wait.
+    *last = Some(now.clone());
+    drop(last);
     let elapsed_ns = now.at.duration_since(prev.at).as_nanos().max(1) as f64;
 
     let cores = std::thread::available_parallelism()
@@ -230,13 +236,17 @@ pub fn read(include_trash: bool) -> Status {
             .total_cmp(&a.cpu)
             .then(b.memory_bytes.cmp(&a.memory_bytes))
     });
-    let top_apps = group_apps(
+    let mut top_apps = group_apps(
         procs.iter().map(|p| {
             let app = platform::app_of(p.pid);
             (app.unwrap_or_else(|| p.name.clone()), p.cpu, p.memory_bytes)
         }),
-        8,
+        usize::MAX,
     );
+    let mut top_apps_cpu = top_apps.clone();
+    top_apps_cpu.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
+    top_apps_cpu.truncate(8);
+    top_apps.truncate(8);
     let mut by_mem = procs.clone();
     by_mem.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
     by_mem.truncate(10);
@@ -261,14 +271,12 @@ pub fn read(include_trash: bool) -> Status {
         total_up: n[1],
     });
 
-    *last = Some(now);
-    drop(last);
-
     Status {
         gpu: platform::gpu(),
         battery: platform::battery(),
         network,
         top_apps,
+        top_apps_cpu,
         hardware: platform::hardware(),
         uptime: platform::uptime().map(format_uptime).unwrap_or_default(),
         uptime_secs: platform::uptime().map(|d| d.as_secs()),
@@ -365,7 +373,7 @@ fn parse_iflist2(buf: &[u8]) -> Option<[u64; 2]> {
     let (mut off, mut total, mut any) = (0usize, [0u64; 2], false);
     while off + 4 <= buf.len() {
         let len = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
-        if len == 0 || off + len > buf.len() {
+        if len < 4 || off + len > buf.len() {
             break;
         }
         let m = &buf[off..off + len];
@@ -1003,6 +1011,10 @@ mod platform {
     /// "performance" / "efficiency" per logical CPU, from the device tree's cluster-type
     /// (E cores enumerate first on Apple silicon: cpu0 is "E"); None on Intel.
     pub fn core_kinds(n: usize) -> Vec<Option<String>> {
+        // a failed first reading (n == 0) must not pin an empty list for the whole session
+        if n == 0 {
+            return Vec::new();
+        }
         static KINDS: std::sync::OnceLock<Vec<Option<String>>> = std::sync::OnceLock::new();
         let kinds = KINDS.get_or_init(|| {
             (0..n)
@@ -1164,7 +1176,7 @@ mod platform {
     fn snapshots() -> Option<u32> {
         static SLOT: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
         cached(&SLOT, Duration::from_secs(60), || {
-            let out = command_output("tmutil", &["listlocalsnapshots", "/"])?;
+            let out = command_output("/usr/bin/tmutil", &["listlocalsnapshots", "/"])?;
             Some(super::count_snapshots(&String::from_utf8_lossy(&out)))
         })
     }
@@ -1173,7 +1185,7 @@ mod platform {
     fn smart() -> Option<String> {
         static SLOT: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
         cached(&SLOT, Duration::from_secs(300), || {
-            let out = command_output("diskutil", &["info", "-plist", "/"])?;
+            let out = command_output("/usr/sbin/diskutil", &["info", "-plist", "/"])?;
             let v = plist::Value::from_reader(std::io::Cursor::new(out)).ok()?;
             let s = v.as_dictionary()?.get("SMARTStatus")?.as_string()?;
             (!s.is_empty() && s != "Not Supported").then(|| s.to_string())

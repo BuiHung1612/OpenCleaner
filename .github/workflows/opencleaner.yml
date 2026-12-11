@@ -285,6 +285,13 @@ jobs:
           name: oce-macos
           path: ${{ runner.temp }}/oce-macos
 
+      - name: debug status crash
+        continue-on-error: true
+        run: |
+          export RUST_BACKTRACE=full
+          echo "--- oce status"; "$RUNNER_TEMP/oce-macos" run '{"op":"status"}' 2>&1 | head -c 3000; echo "exit=$?"
+          echo "--- swift test filter"; swift test --package-path macos --filter engineReadsSystemStatus 2>&1 | tail -40
+          echo "--- swift test no-parallel"; swift test --package-path macos --no-parallel 2>&1 | tail -40
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 

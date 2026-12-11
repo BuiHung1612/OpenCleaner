@@ -157,8 +157,7 @@ extension DashboardPage {
         case .attention: String(localized: "Needs attention")
         case .critical: String(localized: "Critical")
         }
-        return Button { if let t = h.target { detail = t } } label: {
-            HStack(spacing: 8) {
+        let row = HStack(spacing: 8) {
                 Circle().fill(color).frame(width: 10, height: 10).accessibilityHidden(true)
                 Text(verbatim: word).font(.app(15, weight: .semibold))
                 Text(verbatim: "· \(h.reason)").foregroundStyle(.dim)
@@ -166,9 +165,14 @@ extension DashboardPage {
             }
             .font(.app(13))
             .contentShape(Rectangle())
+        // a plain line when there is nothing to open (VoiceOver would read a dimmed button)
+        return Group {
+            if let t = h.target {
+                Button { detail = t } label: { row }.buttonStyle(.plain)
+            } else {
+                row.accessibilityElement(children: .combine)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(h.target == nil)
         .padding(.top, -6)
     }
 }
@@ -272,7 +276,7 @@ extension DashboardPage {
             .init(name: String(localized: "GPU"), values: stream.history[.gpu], color: Color(hex: "#4FC3F7")),
         ].filter { !$0.values.isEmpty }, max: 100, format: { percent($0) })
         appsPanel(String(localized: "Top apps by CPU"),
-                  s.top_apps.array.isEmpty ? s.top_processes.array : s.top_apps.array.sorted { ($0.cpu.double ?? 0) > ($1.cpu.double ?? 0) })
+                  s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array)
     }
 
     // MARK: memory
