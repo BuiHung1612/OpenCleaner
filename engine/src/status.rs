@@ -817,17 +817,6 @@ mod platform {
             }
         }
 
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-
-            #[test]
-            fn a_null_reference_is_none_and_never_released() {
-                // used to CFRelease(NULL) and trap on machines lacking a registry property
-                assert!(Owned::new(std::ptr::null()).is_none());
-            }
-        }
-
         /// The (borrowed) value under `key` of a dictionary; null for anything else.
         pub fn dict_get(dict: Ref, key: &CStr) -> Ref {
             if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
@@ -863,6 +852,17 @@ mod platform {
                 std::slice::from_raw_parts(CFDataGetBytePtr(v), CFDataGetLength(v).max(0) as usize)
             };
             Some(bytes.to_vec())
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn a_null_reference_is_none_and_never_released() {
+                // used to CFRelease(NULL) and trap on machines lacking a registry property
+                assert!(Owned::new(std::ptr::null()).is_none());
+            }
         }
     }
 

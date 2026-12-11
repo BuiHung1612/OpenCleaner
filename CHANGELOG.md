@@ -2,7 +2,7 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
-## 0.3.27
+## 0.3.28
 
 - Dashboard: the CPU, Memory, Disk and Trash cards open a detail page, and the CPU, Memory and Disk cards show a short history chart.
 - CPU details: usage per core (performance and efficiency cores on Apple silicon), user/system/idle split, load average, GPU use and thermal state.
