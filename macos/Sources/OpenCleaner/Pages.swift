@@ -13,10 +13,17 @@ struct DashboardPage: View {
     @AppStorage("refreshOnFocus") private var refreshOnFocus = false
     /// what History counts as freed this month (UTC month, as History does)
     @State private var freedThisMonth: Double?
+    @State var detail: Kind?
+
+    enum Kind: String, Identifiable { case cpu, memory, disk, trash; var id: String { rawValue } }
 
     var body: some View {
+        if let kind = detail { detailPage(kind) } else { overview }
+    }
+
+    private var overview: some View {
         let s = stream.snapshot
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 let hw = s.hardware
                 PageHeader(art: "dashboard", symbol: Module.dashboard.icon, title: String(localized: "Dashboard"),
@@ -44,21 +51,33 @@ struct DashboardPage: View {
                 .font(.app(13)).foregroundStyle(.dim)
                 .padding(.top, -10)
 
+                healthLine(Self.health(status: s, thermal: ProcessInfo.processInfo.thermalState))
+
                 if let error = stream.error { ErrorBanner(message: error) { stream.refresh() } }
 
                 GlassEffectContainer(spacing: 16) {
                     // exactly the four tiles, sharing the width (adaptive columns left an empty fifth slot)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 4), spacing: 16) {
                         Tile(replay: stream.replay, title: String(localized: "CPU"), icon: "cpu", value: percent(s.cpu.usage.double), fraction: (s.cpu.usage.double ?? 0) / 100,
-                             detail: Self.load(s.cpu))
+                             detail: Self.load(s.cpu)) { Sparkline(values: stream.history[.cpu], max: 100) }
+                            .opens { detail = .cpu }
                             .help(s.cpu.load1.double.map { String(localized: "Load average \($0.formatted(.number.precision(.fractionLength(1)))) on \(Int(s.cpu.cores.double ?? 0)) cores") } ?? "")
                         Tile(replay: stream.replay, title: String(localized: "Memory"), icon: "memorychip", value: percent(s.memory.used_percent.double), fraction: (s.memory.used_percent.double ?? 0) / 100,
-                             detail: "\(memBytes(s.memory.used.double)) / \(memBytes(s.memory.total.double))")
+                             detail: "\(memBytes(s.memory.used.double)) / \(memBytes(s.memory.total.double))") { Sparkline(values: stream.history[.memory], max: 100) }
+                            .opens { detail = .memory }
                         let disk = s.disks.array.first { $0.mount.string == "/" }
                         Tile(replay: stream.replay, title: String(localized: "Disk"), icon: "internaldrive", value: percent(disk?.used_percent.double), fraction: (disk?.used_percent.double ?? 0) / 100,
-                             detail: String(localized: "\(bytes(disk.flatMap { d in d.total.double.flatMap { t in d.used.double.map { t - $0 } } })) free"))
-                        trashTile(s.trash_size.double)
+                             detail: String(localized: "\(bytes(disk.flatMap { d in d.total.double.flatMap { t in d.used.double.map { t - $0 } } })) free")) {
+                            Sparkline(values: zip(stream.history[.read], stream.history[.write]).map { $0 + $1 })
+                        }
+                            .opens { detail = .disk }
+                        trashTile(s.trash_size.double).opens { detail = .trash }
                     }
+                }
+
+                HStack(alignment: .top, spacing: 16) {
+                    detailPanel(String(localized: "CPU details"), Self.cpuRows(s.cpu))
+                    detailPanel(String(localized: "Memory details"), Self.memoryRows(s.memory))
                 }
 
                 let tips = Self.suggestions(status: s, junkBytes: junk.phase == .review ? junk.selectedBytes : nil,
@@ -111,6 +130,8 @@ struct DashboardPage: View {
         let module: Module
         /// System Junk opens on this group only ("trash"); nil: everything
         var group: String?
+        /// opens this dashboard detail page instead of a module
+        var detail: Kind?
     }
 
     /// This month's bytes from History's months ("2026-11"), in UTC like the ledger.
@@ -122,13 +143,29 @@ struct DashboardPage: View {
         return history.months.array.first { $0.month.string == month }?.bytes.double
     }
 
-    /// Up to three things worth doing, from the status reading and results already at hand.
+    /// Up to four things worth doing, from the status reading and results already at hand.
     static func suggestions(status s: JSON, junkBytes: Double?, devtoolsBytes: Double) -> [Suggestion] {
         let gb = 1e9
         var out: [Suggestion] = []
+        let m = s.memory
+        if swapFraction(m).map({ $0 > 0.8 }) == true || m.pressure.string.map({ $0 != "normal" }) == true {
+            let app = (s.top_apps.array.max { ($0.memory_bytes.double ?? 0) < ($1.memory_bytes.double ?? 0) }
+                       ?? s.top_memory.array.first).flatMap { p in
+                p.name.string.map { ($0, p.memory_bytes.double ?? 0) }
+            }
+            let text = app.map { String(localized: "Memory is under pressure: \($0.0) uses \(memBytes($0.1)). Quit it or restart") }
+                ?? String(localized: "Memory is under pressure. Quit apps you are not using or restart")
+            out.append(.init(symbol: "memorychip", text: text, module: .dashboard, detail: .memory))
+        }
         if let disk = s.disks.array.first(where: { $0.mount.string == "/" }),
            let total = disk.total.double, let used = disk.used.double, total > 0, (total - used) / total < 0.1 {
             out.append(.init(symbol: "internaldrive", text: String(localized: "Your disk is almost full: \(bytes(total - used)) free"), module: .spaceLens))
+            let purgeable = disk.purgeable.double ?? 0, snapshots = Int(disk.snapshots.double ?? 0)
+            if purgeable > 5 * gb || snapshots > 0 {
+                out.append(.init(symbol: "clock.arrow.circlepath",
+                                 text: String(localized: "The disk is nearly full, with \(bytes(purgeable)) purgeable and \(snapshots) local snapshots"),
+                                 module: .dashboard, detail: .disk))
+            }
         }
         if let trash = s.trash_size.double, trash > gb {
             out.append(.init(symbol: "trash", text: String(localized: "Empty the Trash (\(bytes(trash)))"), module: .tool("clean"), group: "trash"))
@@ -139,11 +176,12 @@ struct DashboardPage: View {
         if devtoolsBytes > 2 * gb {
             out.append(.init(symbol: "hammer", text: String(localized: "Free \(bytes(devtoolsBytes)) from Docker and simulators"), module: .tool("devtools")))
         }
-        return Array(out.prefix(3))
+        return Array(out.prefix(4))
     }
 
     /// The tip's page; for System Junk, limited to its group and scanned if it has not been.
     private func open(_ tip: Suggestion) {
+        if let page = tip.detail { detail = page; return }
         if tip.module == .tool("clean") {
             junk.onlyGroup = tip.group
             junk.tickGroup = tip.group
@@ -173,6 +211,65 @@ struct DashboardPage: View {
         }
         .padding(20)
         .glassPanel()
+    }
+
+    static func cpuRows(_ c: JSON) -> [(String, String)] {
+        var rows: [(String, String)] = []
+        if let u = c.user.double { rows.append((String(localized: "User"), percent(u))) }
+        if let sy = c.system.double { rows.append((String(localized: "System"), percent(sy))) }
+        if let u = c.user.double, let sy = c.system.double { rows.append((String(localized: "Idle"), percent(max(0, 100 - u - sy)))) }
+        if let l1 = c.load1.double, let l5 = c.load5.double, let l15 = c.load15.double {
+            let f = { (d: Double) in d.formatted(.number.precision(.fractionLength(2))) }
+            rows.append((String(localized: "Load average (1 / 5 / 15 min)"), "\(f(l1)) / \(f(l5)) / \(f(l15))"))
+        }
+        if let n = c.cores.double { rows.append((String(localized: "Cores"), "\(Int(n))")) }
+        return rows
+    }
+
+    static func memoryRows(_ m: JSON) -> [(String, String)] {
+        var rows: [(String, String)] = []
+        for (title, v) in [(String(localized: "App memory"), m.app), (String(localized: "Wired"), m.wired),
+                           (String(localized: "Compressed"), m.compressed), (String(localized: "Cached files"), m.cached)] {
+            if let n = v.double { rows.append((title, memBytes(n))) }
+        }
+        return rows + memoryStateRows(m)
+    }
+
+    /// Swap and pressure: the rows the Memory page keeps next to its composition bar.
+    static func memoryStateRows(_ m: JSON) -> [(String, String)] {
+        var rows: [(String, String)] = []
+        if let total = m.swap_total.double, let used = m.swap_used.double {
+            rows.append((String(localized: "Swap used"), total > 0 ? "\(memBytes(used)) / \(memBytes(total))" : String(localized: "None")))
+        }
+        if let p = m.pressure.string {
+            let word = switch p {
+            case "critical": String(localized: "Critical")
+            case "warning": String(localized: "Warning")
+            default: String(localized: "Normal")
+            }
+            rows.append((String(localized: "Memory pressure"), word))
+        }
+        return rows
+    }
+
+    @ViewBuilder
+    func detailPanel(_ title: String, _ rows: [(String, String)]) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: title).font(.app(15, weight: .semibold)).padding(.bottom, 2)
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                    HStack {
+                        Text(verbatim: r.0)
+                        Spacer()
+                        Text(verbatim: r.1).monospacedDigit().foregroundStyle(.dim)
+                    }
+                    .font(.app(13))
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .glassPanel()
+        }
     }
 
     /// The load average in words (not the CPU percentage above it, which can be high while
@@ -206,6 +303,13 @@ struct DashboardPage: View {
 func openFullDiskAccess() {
     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
         NSWorkspace.shared.open(url)
+    }
+}
+
+extension View {
+    /// Makes a card open its detail; buttons inside it keep their own clicks.
+    func opens(_ action: @escaping () -> Void) -> some View {
+        contentShape(Rectangle()).onTapGesture(perform: action).accessibilityAddTraits(.isButton)
     }
 }
 
@@ -720,6 +824,8 @@ final class StatusStream {
     private(set) var loading = false
     private(set) var trashLoading = false
     private(set) var updatedAt: Date?
+    /// the last 60 readings, kept until the app quits
+    private(set) var history = StatusHistory()
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var lastRead = Date.distantPast
     @ObservationIgnored private let readStatus: () async -> JSON
@@ -735,6 +841,7 @@ final class StatusStream {
         var fields = json.raw as? [String: Any] ?? [:]
         fields["trash_size"] = snapshot.trash_size.raw
         snapshot = JSON(fields)
+        history.append(json)
         updatedAt = Date()
         lastRead = Date()
     }

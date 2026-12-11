@@ -2,6 +2,14 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.26
+
+- Dashboard: the CPU, Memory, Disk and Trash cards open a detail page, and the CPU, Memory and Disk cards show a short history chart.
+- CPU details: usage per core (performance and efficiency cores on Apple silicon), user/system/idle split, load average, GPU use and thermal state.
+- Memory details: app, wired, compressed and cached memory, swap used, swap and page rates, compression ratio, memory pressure and the apps using the most memory.
+- Disk details: purgeable space, read/write speed, SMART status and the number of local Time Machine snapshots, with notes on what OpenCleaner can and cannot do about them. Network speed and totals (all active interfaces added together, so a VPN can count traffic twice) and battery health on laptops.
+- A health line under the title (Good, Needs attention, Critical) and new suggestions when memory is under pressure or swap is nearly full.
+
 ## 0.3.25
 
 - `oce mcp`: paths starting with `~` (`~`, `~/Library`) now mean the home folder in every tool. Before, `space_lens` and `measure_paths` answered "No such file or directory" for them.

@@ -19,6 +19,53 @@ pub struct Status {
     /// Bytes in the Trash / Recycle Bin, when readable.
     pub trash_size: Option<u64>,
     pub top_processes: Vec<Process>,
+    /// The same list ordered by memory, for the Memory detail
+    pub top_memory: Vec<Process>,
+    /// GPU utilization percent (macOS), when readable
+    pub gpu: Option<f64>,
+    pub network: Option<Network>,
+    /// None on desktops
+    pub battery: Option<Battery>,
+    /// Top 8 apps by memory, processes grouped by app bundle
+    pub top_apps: Vec<App>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Core {
+    /// percent 0-100
+    pub usage: f64,
+    /// "performance" | "efficiency" | null
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Network {
+    pub down_bps: f64,
+    pub up_bps: f64,
+    /// bytes since boot, over the interfaces that are up (loopback excluded)
+    pub total_down: u64,
+    pub total_up: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Battery {
+    pub percent: f64,
+    pub charging: bool,
+    pub cycles: Option<u32>,
+    /// maximum capacity as a percent of the design capacity
+    pub health_percent: Option<f64>,
+    /// magnitude of the current charge or discharge power
+    pub power_w: Option<f64>,
+    pub minutes_remaining: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct App {
+    pub name: String,
+    pub processes: u32,
+    /// percent of one core, summed over its processes
+    pub cpu: f64,
+    pub memory_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -35,6 +82,12 @@ pub struct Cpu {
     pub usage: f64,
     pub cores: usize,
     pub load1: Option<f64>,
+    pub load5: Option<f64>,
+    pub load15: Option<f64>,
+    /// percent of all cores spent in user code / in the kernel (macOS only)
+    pub user: Option<f64>,
+    pub system: Option<f64>,
+    pub per_core: Vec<Core>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -44,6 +97,22 @@ pub struct Memory {
     pub used_percent: f64,
     /// Not in use at all (file caches count as used here, unlike in `used`)
     pub free: u64,
+    /// Breakdown as Activity Monitor shows it (macOS only)
+    pub app: Option<u64>,
+    pub wired: Option<u64>,
+    pub compressed: Option<u64>,
+    pub cached: Option<u64>,
+    pub swap_used: Option<u64>,
+    pub swap_total: Option<u64>,
+    /// "normal" | "warning" | "critical"
+    pub pressure: Option<String>,
+    /// per second, since the previous reading (macOS only)
+    pub swapins_per_s: Option<f64>,
+    pub swapouts_per_s: Option<f64>,
+    pub pageins_per_s: Option<f64>,
+    pub pageouts_per_s: Option<f64>,
+    /// uncompressed bytes / bytes the compressor occupies
+    pub compression_ratio: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -52,6 +121,14 @@ pub struct Disk {
     pub total: u64,
     pub used: u64,
     pub used_percent: f64,
+    /// Space macOS frees on demand (macOS only)
+    pub purgeable: Option<u64>,
+    /// Local Time Machine snapshots (macOS only)
+    pub snapshots: Option<u32>,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
+    /// e.g. "Verified"; None when the drive does not report it
+    pub smart: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -68,6 +145,20 @@ struct Sample {
     at: Instant,
     cpu: platform::CpuTicks,
     procs: Vec<(i32, u64)>, // pid, cpu time in ns
+    counters: Counters,
+}
+
+/// Cumulative counters the dashboard turns into rates; each is None when unreadable.
+#[derive(Clone, Default)]
+pub struct Counters {
+    /// per logical CPU: user, system, idle, nice ticks (32-bit, they wrap)
+    cores: Vec<[u32; 4]>,
+    /// pageins, pageouts, swapins, swapouts
+    vm: Option<[u64; 4]>,
+    /// bytes read, written (all block storage drivers)
+    disk: Option<[u64; 2]>,
+    /// bytes in, out (interfaces that are up, no loopback)
+    net: Option<[u64; 2]>,
 }
 
 static LAST: Mutex<Option<Sample>> = Mutex::new(None);
@@ -90,10 +181,27 @@ pub fn read(include_trash: bool) -> Status {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    let load = platform::loads();
+    let split = platform::cpu_split(&prev.cpu, &now.cpu);
     let cpu = Cpu {
         usage: platform::cpu_usage(&prev.cpu, &now.cpu),
         cores,
-        load1: platform::load1(),
+        load1: load.map(|l| l[0]),
+        load5: load.map(|l| l[1]),
+        load15: load.map(|l| l[2]),
+        user: split.map(|s| s.0),
+        system: split.map(|s| s.1),
+        per_core: prev
+            .counters
+            .cores
+            .iter()
+            .zip(&now.counters.cores)
+            .zip(platform::core_kinds(now.counters.cores.len()))
+            .map(|((a, b), kind)| Core {
+                usage: core_usage(a, b),
+                kind,
+            })
+            .collect(),
     };
 
     let mut procs: Vec<Process> = platform::processes()
@@ -122,19 +230,51 @@ pub fn read(include_trash: bool) -> Status {
             .total_cmp(&a.cpu)
             .then(b.memory_bytes.cmp(&a.memory_bytes))
     });
+    let top_apps = group_apps(
+        procs.iter().map(|p| {
+            let app = platform::app_of(p.pid);
+            (app.unwrap_or_else(|| p.name.clone()), p.cpu, p.memory_bytes)
+        }),
+        8,
+    );
+    let mut by_mem = procs.clone();
+    by_mem.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
+    by_mem.truncate(10);
     procs.truncate(10);
+
+    let secs = elapsed_ns / 1e9;
+    let (pc, nc) = (&prev.counters, &now.counters);
+    let mut memory = platform::memory();
+    memory.pageins_per_s = rate_at(&pc.vm, &nc.vm, 0, secs);
+    memory.pageouts_per_s = rate_at(&pc.vm, &nc.vm, 1, secs);
+    memory.swapins_per_s = rate_at(&pc.vm, &nc.vm, 2, secs);
+    memory.swapouts_per_s = rate_at(&pc.vm, &nc.vm, 3, secs);
+    let mut disks = platform::disks();
+    if let Some(d) = disks.first_mut() {
+        d.read_bps = rate_at(&pc.disk, &nc.disk, 0, secs);
+        d.write_bps = rate_at(&pc.disk, &nc.disk, 1, secs);
+    }
+    let network = nc.net.map(|n| Network {
+        down_bps: rate_at(&pc.net, &nc.net, 0, secs).unwrap_or(0.0),
+        up_bps: rate_at(&pc.net, &nc.net, 1, secs).unwrap_or(0.0),
+        total_down: n[0],
+        total_up: n[1],
+    });
 
     *last = Some(now);
     drop(last);
 
-    let memory = platform::memory();
-    let disks = platform::disks();
     Status {
+        gpu: platform::gpu(),
+        battery: platform::battery(),
+        network,
+        top_apps,
         hardware: platform::hardware(),
         uptime: platform::uptime().map(format_uptime).unwrap_or_default(),
         uptime_secs: platform::uptime().map(|d| d.as_secs()),
         trash_size: if include_trash { trash_size() } else { None },
         top_processes: procs,
+        top_memory: by_mem,
         cpu,
         memory,
         disks,
@@ -149,7 +289,115 @@ fn sample() -> Sample {
             .into_iter()
             .map(|(pid, _, ns, _)| (pid, ns))
             .collect(),
+        counters: platform::counters(),
     }
+}
+
+/// Per second between two readings of a cumulative counter; None when it went backwards
+/// (a drive was removed, the counter was reset) or is unreadable.
+fn rate_at<const N: usize>(
+    prev: &Option<[u64; N]>,
+    now: &Option<[u64; N]>,
+    i: usize,
+    secs: f64,
+) -> Option<f64> {
+    let (a, b) = (prev.as_ref()?[i], now.as_ref()?[i]);
+    (b >= a && secs > 0.0).then(|| (b - a) as f64 / secs)
+}
+
+/// Busy percent of one core between two readings of its [user, system, idle, nice] ticks.
+fn core_usage(a: &[u32; 4], b: &[u32; 4]) -> f64 {
+    let d: Vec<u64> = (0..4).map(|i| b[i].wrapping_sub(a[i]) as u64).collect();
+    let total: u64 = d.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    (d[0] + d[1] + d[3]) as f64 / total as f64 * 100.0
+}
+
+/// Uncompressed bytes per byte the compressor occupies; None for an idle compressor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn compression_ratio(uncompressed_pages: u64, compressed_pages: u64) -> Option<f64> {
+    (uncompressed_pages > 0 && compressed_pages > 0)
+        .then(|| uncompressed_pages as f64 / compressed_pages as f64)
+}
+
+/// "Google Chrome" for /Applications/Google Chrome.app/Contents/Frameworks/.../Helper: the
+/// outermost .app folder of an executable path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_bundle_name(path: &str) -> Option<String> {
+    path.split('/')
+        .find_map(|c| c.strip_suffix(".app").filter(|n| !n.is_empty()))
+        .map(str::to_owned)
+}
+
+/// Sum (name, cpu, memory) rows by name; the `limit` largest by memory.
+fn group_apps(rows: impl IntoIterator<Item = (String, f64, u64)>, limit: usize) -> Vec<App> {
+    let mut by_name: std::collections::HashMap<String, App> = Default::default();
+    for (name, cpu, memory_bytes) in rows {
+        let app = by_name.entry(name.clone()).or_insert_with(|| App {
+            name,
+            ..Default::default()
+        });
+        app.processes += 1;
+        app.cpu += cpu;
+        app.memory_bytes += memory_bytes;
+    }
+    let mut apps: Vec<App> = by_name.into_values().collect();
+    apps.sort_by(|a, b| {
+        b.memory_bytes
+            .cmp(&a.memory_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    apps.truncate(limit);
+    apps
+}
+
+/// Sum of the bytes in / out of the interfaces that are up and not loopback in a
+/// NET_RT_IFLIST2 dump (if_msghdr2 records: msglen u16 @0, type u8 @3, flags i32 @8,
+/// if_data64 @32 with ibytes @96 and obytes @104).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_iflist2(buf: &[u8]) -> Option<[u64; 2]> {
+    const RTM_IFINFO2: u8 = 0x12;
+    const IFF_UP: i32 = 0x1;
+    const IFF_LOOPBACK: i32 = 0x8;
+    let u64_at = |b: &[u8], o: usize| u64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
+    let (mut off, mut total, mut any) = (0usize, [0u64; 2], false);
+    while off + 4 <= buf.len() {
+        let len = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+        if len == 0 || off + len > buf.len() {
+            break;
+        }
+        let m = &buf[off..off + len];
+        if m[3] == RTM_IFINFO2 && len >= 112 {
+            let flags = i32::from_ne_bytes(m[8..12].try_into().unwrap());
+            if flags & IFF_UP != 0 && flags & IFF_LOOPBACK == 0 {
+                total[0] += u64_at(m, 96);
+                total[1] += u64_at(m, 104);
+                any = true;
+            }
+        }
+        off += len;
+    }
+    any.then_some(total)
+}
+
+/// Battery current as signed mA: some firmwares store it as an unsigned 32-bit number.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn signed_ma(v: i64) -> i64 {
+    if v > i32::MAX as i64 && v <= u32::MAX as i64 {
+        v as u32 as i32 as i64
+    } else {
+        v
+    }
+}
+
+/// Snapshots in `tmutil listlocalsnapshots` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn count_snapshots(out: &str) -> u32 {
+    out.lines()
+        .filter(|l| l.starts_with("com.apple.TimeMachine"))
+        .count() as u32
 }
 
 fn format_uptime(d: Duration) -> String {
@@ -198,9 +446,12 @@ fn format_gb(bytes: u64) -> String {
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 mod platform {
-    use super::{Disk, Hardware, Memory, format_gb};
+    use super::{
+        Battery, Counters, Disk, Hardware, Memory, app_bundle_name, compression_ratio, format_gb,
+    };
     use std::ffi::{CStr, CString, c_int};
-    use std::time::Duration;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     pub type CpuTicks = [u64; 4]; // user, system, idle, nice
 
@@ -343,9 +594,31 @@ mod platform {
         (d[0] + d[1] + d[3]) as f64 / total as f64 * 100.0
     }
 
-    pub fn load1() -> Option<f64> {
+    pub fn loads() -> Option<[f64; 3]> {
         let mut l = [0f64; 3];
-        (unsafe { getloadavg(l.as_mut_ptr(), 3) } > 0).then_some(l[0])
+        (unsafe { getloadavg(l.as_mut_ptr(), 3) } == 3).then_some(l)
+    }
+
+    /// (user + nice, system) percent of all cores between two readings
+    pub fn cpu_split(a: &CpuTicks, b: &CpuTicks) -> Option<(f64, f64)> {
+        let d: Vec<u64> = (0..4).map(|i| b[i].wrapping_sub(a[i])).collect();
+        let total = d.iter().sum::<u64>();
+        (total > 0).then(|| {
+            (
+                (d[0] + d[3]) as f64 / total as f64 * 100.0,
+                d[1] as f64 / total as f64 * 100.0,
+            )
+        })
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SwapUsage {
+        total: u64,
+        avail: u64,
+        used: u64,
+        pagesize: u32,
+        encrypted: bool,
     }
 
     pub fn memory() -> Memory {
@@ -373,6 +646,16 @@ mod platform {
         } else {
             0
         };
+        let vm_ok = |v: u64| (rc == 0).then_some(v * page);
+        let swap = sysctl_value::<SwapUsage>("vm.swapusage");
+        let pressure = sysctl_value::<i32>("kern.memorystatus_vm_pressure_level").map(|l| {
+            match l {
+                4.. => "critical",
+                2.. => "warning",
+                _ => "normal",
+            }
+            .to_string()
+        });
         Memory {
             total,
             used,
@@ -382,6 +665,22 @@ mod platform {
                 0.0
             },
             free,
+            app: vm_ok((vm.internal_page_count as u64).saturating_sub(vm.purgeable_count as u64)),
+            wired: vm_ok(vm.wire_count as u64),
+            compressed: vm_ok(vm.compressor_page_count as u64),
+            cached: vm_ok(vm.external_page_count as u64 + vm.purgeable_count as u64),
+            swap_used: swap.map(|s| s.used),
+            swap_total: swap.map(|s| s.total),
+            pressure,
+            compression_ratio: (rc == 0)
+                .then(|| {
+                    compression_ratio(
+                        vm.total_uncompressed_pages_in_compressor,
+                        vm.compressor_page_count as u64,
+                    )
+                })
+                .flatten(),
+            ..Default::default()
         }
     }
 
@@ -398,7 +697,8 @@ mod platform {
             return Vec::new();
         }
         let total = st.f_blocks * st.f_bsize as u64;
-        let used = total.saturating_sub(st.f_bavail * st.f_bsize as u64);
+        let avail = st.f_bavail * st.f_bsize as u64;
+        let used = total.saturating_sub(avail);
         vec![Disk {
             mount: "/".into(),
             total,
@@ -408,6 +708,10 @@ mod platform {
             } else {
                 0.0
             },
+            purgeable: important_capacity(path).map(|i| i.saturating_sub(avail)),
+            snapshots: snapshots(),
+            smart: smart(),
+            ..Default::default()
         }]
     }
 
@@ -469,6 +773,418 @@ mod platform {
         (n > 0).then(|| std::ffi::OsString::from_vec(buf).into())
     }
 
+    // ---- Core Foundation / IOKit helpers: every object taken is released on drop ----
+
+    mod cf {
+        use std::ffi::{CStr, c_void};
+        pub type Ref = *const c_void;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithCString(alloc: Ref, s: *const i8, encoding: u32) -> Ref;
+            fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
+            fn CFDictionaryGetTypeID() -> usize;
+            fn CFGetTypeID(cf: Ref) -> usize;
+            fn CFNumberGetTypeID() -> usize;
+            fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
+            fn CFBooleanGetTypeID() -> usize;
+            fn CFBooleanGetValue(b: Ref) -> u8;
+            fn CFDataGetTypeID() -> usize;
+            fn CFDataGetLength(data: Ref) -> isize;
+            fn CFDataGetBytePtr(data: Ref) -> *const u8;
+            fn CFRelease(cf: Ref);
+        }
+
+        /// A +1 reference, released on drop.
+        pub struct Owned(pub Ref);
+        impl Owned {
+            pub fn new(r: Ref) -> Option<Self> {
+                (!r.is_null()).then_some(Self(r))
+            }
+        }
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0) }
+            }
+        }
+
+        /// The (borrowed) value under `key` of a dictionary; null for anything else.
+        pub fn dict_get(dict: Ref, key: &CStr) -> Ref {
+            if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+                return std::ptr::null();
+            }
+            let Some(k) = Owned::new(unsafe {
+                CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), 0x0800_0100)
+            }) else {
+                return std::ptr::null();
+            };
+            unsafe { CFDictionaryGetValue(dict, k.0) }
+        }
+
+        pub fn i64_of(v: Ref) -> Option<i64> {
+            if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+                return None;
+            }
+            let mut out = 0i64;
+            // kCFNumberSInt64Type
+            (unsafe { CFNumberGetValue(v, 4, (&mut out as *mut i64).cast()) } != 0).then_some(out)
+        }
+
+        pub fn bool_of(v: Ref) -> Option<bool> {
+            (!v.is_null() && unsafe { CFGetTypeID(v) == CFBooleanGetTypeID() })
+                .then(|| unsafe { CFBooleanGetValue(v) } != 0)
+        }
+
+        pub fn data_of(v: Ref) -> Option<Vec<u8>> {
+            if v.is_null() || unsafe { CFGetTypeID(v) != CFDataGetTypeID() } {
+                return None;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(CFDataGetBytePtr(v), CFDataGetLength(v).max(0) as usize)
+            };
+            Some(bytes.to_vec())
+        }
+    }
+
+    mod io {
+        use super::cf::{self, Ref};
+        use std::ffi::{CStr, c_char};
+
+        #[link(name = "IOKit", kind = "framework")]
+        unsafe extern "C" {
+            fn IOServiceMatching(name: *const c_char) -> Ref;
+            fn IOServiceGetMatchingServices(main_port: u32, matching: Ref, it: *mut u32) -> i32;
+            fn IOIteratorNext(it: u32) -> u32;
+            fn IORegistryEntryFromPath(main_port: u32, path: *const c_char) -> u32;
+            fn IORegistryEntryCreateCFProperty(
+                entry: u32,
+                key: Ref,
+                alloc: Ref,
+                options: u32,
+            ) -> Ref;
+            fn IOObjectRelease(object: u32) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithCString(alloc: Ref, s: *const c_char, encoding: u32) -> Ref;
+        }
+
+        /// A registry entry, released on drop.
+        pub struct Obj(u32);
+        impl Drop for Obj {
+            fn drop(&mut self) {
+                unsafe { IOObjectRelease(self.0) };
+            }
+        }
+        impl Obj {
+            pub fn prop(&self, key: &CStr) -> Option<cf::Owned> {
+                let k = cf::Owned::new(unsafe {
+                    CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), 0x0800_0100)
+                })?;
+                cf::Owned::new(unsafe {
+                    IORegistryEntryCreateCFProperty(self.0, k.0, std::ptr::null(), 0)
+                })
+            }
+            /// A number property
+            pub fn int(&self, key: &CStr) -> Option<i64> {
+                self.prop(key).and_then(|p| cf::i64_of(p.0))
+            }
+            pub fn flag(&self, key: &CStr) -> Option<bool> {
+                self.prop(key).and_then(|p| cf::bool_of(p.0))
+            }
+        }
+
+        /// Every service of an IOKit class.
+        pub fn services(class: &CStr) -> Vec<Obj> {
+            let mut out = Vec::new();
+            let mut it = 0u32;
+            // the matching dictionary is consumed by the call
+            let rc = unsafe {
+                IOServiceGetMatchingServices(0, IOServiceMatching(class.as_ptr()), &mut it)
+            };
+            if rc != 0 {
+                return out;
+            }
+            loop {
+                let o = unsafe { IOIteratorNext(it) };
+                if o == 0 {
+                    break;
+                }
+                out.push(Obj(o));
+            }
+            unsafe { IOObjectRelease(it) };
+            out
+        }
+
+        pub fn from_path(path: &CStr) -> Option<Obj> {
+            let o = unsafe { IORegistryEntryFromPath(0, path.as_ptr()) };
+            (o != 0).then_some(Obj(o))
+        }
+    }
+
+    /// Result of `f`, rerun only when older than `ttl`.
+    fn cached<T: Clone>(
+        slot: &Mutex<Option<(Instant, T)>>,
+        ttl: Duration,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        if let Ok(g) = slot.lock()
+            && let Some((at, v)) = &*g
+            && at.elapsed() < ttl
+        {
+            return v.clone();
+        }
+        let v = f();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((Instant::now(), v.clone()));
+        }
+        v
+    }
+
+    fn command_output(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+        let out = std::process::Command::new(cmd).args(args).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    // ---- readings ----
+
+    /// GPU busy percent: the busiest accelerator.
+    pub fn gpu() -> Option<f64> {
+        io::services(c"IOAccelerator")
+            .iter()
+            .filter_map(|s| {
+                let stats = s.prop(c"PerformanceStatistics")?;
+                cf::i64_of(cf::dict_get(stats.0, c"Device Utilization %"))
+            })
+            .max()
+            .map(|v| v as f64)
+    }
+
+    /// user, system, idle, nice ticks of every logical CPU.
+    #[allow(clippy::chunks_exact_to_as_chunks)] // as_chunks needs a newer toolchain
+    fn core_ticks() -> Vec<[u32; 4]> {
+        let mut n: libc::natural_t = 0;
+        let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+        let mut count: libc::mach_msg_type_number_t = 0;
+        let rc = unsafe {
+            libc::host_processor_info(
+                libc::mach_host_self(),
+                libc::PROCESSOR_CPU_LOAD_INFO,
+                &mut n,
+                &mut info,
+                &mut count,
+            )
+        };
+        if rc != 0 || info.is_null() {
+            return Vec::new();
+        }
+        let ticks = unsafe { std::slice::from_raw_parts(info as *const u32, count as usize) }
+            .chunks_exact(4) // CPU_STATE_MAX
+            .map(|c| {
+                [
+                    c[libc::CPU_STATE_USER as usize],
+                    c[libc::CPU_STATE_SYSTEM as usize],
+                    c[libc::CPU_STATE_IDLE as usize],
+                    c[libc::CPU_STATE_NICE as usize],
+                ]
+            })
+            .collect();
+        // the array is ours to give back
+        unsafe {
+            libc::vm_deallocate(
+                libc::mach_task_self(),
+                info as libc::vm_address_t,
+                count as usize * 4,
+            )
+        };
+        ticks
+    }
+
+    /// "performance" / "efficiency" per logical CPU, from the device tree's cluster-type
+    /// (E cores enumerate first on Apple silicon: cpu0 is "E"); None on Intel.
+    pub fn core_kinds(n: usize) -> Vec<Option<String>> {
+        static KINDS: std::sync::OnceLock<Vec<Option<String>>> = std::sync::OnceLock::new();
+        let kinds = KINDS.get_or_init(|| {
+            (0..n)
+                .map(|i| {
+                    let path = CString::new(format!("IODeviceTree:/cpus/cpu{i}")).ok()?;
+                    let data = io::from_path(&path)?.prop(c"cluster-type")?;
+                    match cf::data_of(data.0)?.first()? {
+                        b'P' => Some("performance".to_string()),
+                        b'E' => Some("efficiency".to_string()),
+                        _ => None,
+                    }
+                })
+                .collect()
+        });
+        (0..n).map(|i| kinds.get(i).cloned().flatten()).collect()
+    }
+
+    fn vm_stats() -> Option<libc::vm_statistics64> {
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let rc = unsafe {
+            libc::host_statistics64(
+                libc::mach_host_self(),
+                libc::HOST_VM_INFO64,
+                (&mut vm as *mut libc::vm_statistics64).cast(),
+                &mut count,
+            )
+        };
+        (rc == 0).then_some(vm)
+    }
+
+    /// Bytes read and written, summed over the block storage drivers.
+    fn disk_bytes() -> Option<[u64; 2]> {
+        let mut total = [0u64; 2];
+        let mut any = false;
+        for d in io::services(c"IOBlockStorageDriver") {
+            let Some(stats) = d.prop(c"Statistics") else {
+                continue;
+            };
+            let get = |k| cf::i64_of(cf::dict_get(stats.0, k));
+            if let (Some(r), Some(w)) = (get(c"Bytes (Read)"), get(c"Bytes (Write)")) {
+                total[0] += r.max(0) as u64;
+                total[1] += w.max(0) as u64;
+                any = true;
+            }
+        }
+        any.then_some(total)
+    }
+
+    /// Bytes in and out over the interfaces that are up, from the routing sysctl's 64-bit
+    /// counters (getifaddrs' if_data would wrap at 4 GB).
+    fn net_bytes() -> Option<[u64; 2]> {
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+        let mut len = 0usize;
+        let mut get = |buf: *mut libc::c_void, len: &mut usize| unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf,
+                len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if get(std::ptr::null_mut(), &mut len) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len + len / 8];
+        len = buf.len();
+        if get(buf.as_mut_ptr().cast(), &mut len) != 0 {
+            return None;
+        }
+        super::parse_iflist2(&buf[..len])
+    }
+
+    pub fn counters() -> Counters {
+        Counters {
+            cores: core_ticks(),
+            vm: vm_stats().map(|v| [v.pageins, v.pageouts, v.swapins, v.swapouts]),
+            disk: disk_bytes(),
+            net: net_bytes(),
+        }
+    }
+
+    pub fn battery() -> Option<Battery> {
+        let b = io::services(c"AppleSmartBattery").into_iter().next()?;
+        // desktops have the service too, without a battery
+        if b.flag(c"BatteryInstalled") == Some(false) {
+            return None;
+        }
+        let max = b.int(c"MaxCapacity").filter(|m| *m > 0)?;
+        let cur = b.int(c"CurrentCapacity")?;
+        // Apple silicon reports percent in Max/CurrentCapacity and mAh in the Raw ones
+        let full = b.int(c"AppleRawMaxCapacity").unwrap_or(max);
+        let design = b.int(c"DesignCapacity").filter(|d| *d > 0);
+        let power = b
+            .int(c"Amperage")
+            .zip(b.int(c"Voltage"))
+            .map(|(a, v)| super::signed_ma(a).unsigned_abs() as f64 * v as f64 / 1e6);
+        Some(Battery {
+            percent: (cur as f64 / max as f64 * 100.0).clamp(0.0, 100.0),
+            charging: b.flag(c"IsCharging").unwrap_or(false),
+            cycles: b.int(c"CycleCount").and_then(|c| u32::try_from(c).ok()),
+            health_percent: design.map(|d| full as f64 / d as f64 * 100.0),
+            power_w: power,
+            // 65535 means "still calculating"
+            minutes_remaining: b
+                .int(c"TimeRemaining")
+                .filter(|m| (1..65535).contains(m))
+                .map(|m| m as u32),
+        })
+    }
+
+    /// What "available for important usage" counts beyond free blocks (purgeable space is
+    /// in it), as Finder's "Available" does.
+    fn important_capacity(path: &str) -> Option<u64> {
+        use cf::Ref;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFURLVolumeAvailableCapacityForImportantUsageKey: Ref;
+            fn CFURLCreateFromFileSystemRepresentation(
+                alloc: Ref,
+                buf: *const u8,
+                len: isize,
+                is_dir: u8,
+            ) -> Ref;
+            fn CFURLCopyResourcePropertyForKey(
+                url: Ref,
+                key: Ref,
+                value: *mut Ref,
+                error: *mut Ref,
+            ) -> u8;
+        }
+        let url = cf::Owned::new(unsafe {
+            CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                path.as_ptr(),
+                path.len() as isize,
+                1,
+            )
+        })?;
+        let mut value: Ref = std::ptr::null();
+        let ok = unsafe {
+            CFURLCopyResourcePropertyForKey(
+                url.0,
+                kCFURLVolumeAvailableCapacityForImportantUsageKey,
+                &mut value,
+                std::ptr::null_mut(),
+            )
+        };
+        let value = cf::Owned::new(value);
+        value
+            .filter(|_| ok != 0)
+            .and_then(|v| cf::i64_of(v.0))
+            .map(|v| v.max(0) as u64)
+    }
+
+    /// Local Time Machine snapshots on the startup volume (cached 60 s: it spawns tmutil).
+    fn snapshots() -> Option<u32> {
+        static SLOT: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
+        cached(&SLOT, Duration::from_secs(60), || {
+            let out = command_output("tmutil", &["listlocalsnapshots", "/"])?;
+            Some(super::count_snapshots(&String::from_utf8_lossy(&out)))
+        })
+    }
+
+    /// The startup drive's SMART verdict (cached 5 min: it spawns diskutil).
+    fn smart() -> Option<String> {
+        static SLOT: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+        cached(&SLOT, Duration::from_secs(300), || {
+            let out = command_output("diskutil", &["info", "-plist", "/"])?;
+            let v = plist::Value::from_reader(std::io::Cursor::new(out)).ok()?;
+            let s = v.as_dictionary()?.get("SMARTStatus")?.as_string()?;
+            (!s.is_empty() && s != "Not Supported").then(|| s.to_string())
+        })
+    }
+
+    /// The app bundle a process runs from, when its path says.
+    pub fn app_of(pid: i32) -> Option<String> {
+        app_bundle_name(pid_path(pid)?.to_str()?)
+    }
+
     /// (pid, name, cpu time in ns, resident bytes) of every process we may inspect.
     pub fn processes() -> Vec<(i32, String, u64, u64)> {
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
@@ -520,8 +1236,30 @@ mod platform {
     }
 }
 
+/// Readings only macOS has: nothing elsewhere.
+#[cfg(not(target_os = "macos"))]
+mod stub {
+    use super::{Battery, Counters};
+    pub fn counters() -> Counters {
+        Counters::default()
+    }
+    pub fn core_kinds(n: usize) -> Vec<Option<String>> {
+        vec![None; n]
+    }
+    pub fn gpu() -> Option<f64> {
+        None
+    }
+    pub fn battery() -> Option<Battery> {
+        None
+    }
+    pub fn app_of(_pid: i32) -> Option<String> {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod platform {
+    pub use super::stub::*;
     use super::{Disk, Hardware, Memory, format_gb};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::FILETIME;
@@ -556,7 +1294,11 @@ mod platform {
         }
     }
 
-    pub fn load1() -> Option<f64> {
+    pub fn loads() -> Option<[f64; 3]> {
+        None
+    }
+
+    pub fn cpu_split(_: &CpuTicks, _: &CpuTicks) -> Option<(f64, f64)> {
         None
     }
 
@@ -572,6 +1314,7 @@ mod platform {
             used,
             used_percent: used as f64 / m.ullTotalPhys.max(1) as f64 * 100.0,
             free: m.ullAvailPhys,
+            ..Default::default()
         }
     }
 
@@ -590,6 +1333,7 @@ mod platform {
             total,
             used,
             used_percent: used as f64 / total.max(1) as f64 * 100.0,
+            ..Default::default()
         }]
     }
 
@@ -676,6 +1420,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
+    pub use super::stub::*;
     use super::{Disk, Hardware, Memory};
     use std::time::Duration;
     pub type CpuTicks = [u64; 1];
@@ -685,7 +1430,10 @@ mod platform {
     pub fn cpu_usage(_: &CpuTicks, _: &CpuTicks) -> f64 {
         0.0
     }
-    pub fn load1() -> Option<f64> {
+    pub fn loads() -> Option<[f64; 3]> {
+        None
+    }
+    pub fn cpu_split(_: &CpuTicks, _: &CpuTicks) -> Option<(f64, f64)> {
         None
     }
     pub fn memory() -> Memory {
@@ -725,5 +1473,89 @@ mod name_tests {
         assert_eq!(process_name("1.0".into(), || None), "1.0");
         assert!(!version_like("..."));
         assert!(!version_like("node22"));
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn rates() {
+        assert_eq!(rate_at(&Some([10, 0]), &Some([30, 0]), 0, 2.0), Some(10.0));
+        assert_eq!(rate_at(&Some([30]), &Some([10]), 0, 1.0), None); // went backwards
+        assert_eq!(rate_at(&None, &Some([1]), 0, 1.0), None);
+        assert_eq!(rate_at(&Some([1]), &Some([2]), 0, 0.0), None);
+    }
+
+    #[test]
+    fn core_usage_handles_wrap_and_idle() {
+        assert_eq!(core_usage(&[0, 0, 0, 0], &[25, 25, 50, 0]), 50.0);
+        assert_eq!(core_usage(&[5; 4], &[5; 4]), 0.0);
+        // user ticks wrapped past u32::MAX: 10 busy, 10 idle
+        assert_eq!(core_usage(&[u32::MAX - 4, 0, 0, 0], &[5, 0, 10, 0]), 50.0);
+    }
+
+    #[test]
+    fn compression() {
+        assert_eq!(compression_ratio(300, 100), Some(3.0));
+        assert_eq!(compression_ratio(0, 100), None);
+        assert_eq!(compression_ratio(100, 0), None);
+    }
+
+    #[test]
+    fn apps_group_by_outermost_bundle() {
+        let chrome = "/Applications/Google Chrome.app/Contents/Frameworks/G.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper";
+        assert_eq!(app_bundle_name(chrome).as_deref(), Some("Google Chrome"));
+        assert_eq!(app_bundle_name("/usr/bin/ssh"), None);
+        assert_eq!(app_bundle_name("/x/.app/y"), None);
+
+        let rows = [
+            ("Google Chrome", 10.0, 300u64),
+            ("node", 1.0, 100),
+            ("Google Chrome", 5.0, 200),
+            ("Mail", 0.0, 50),
+        ]
+        .map(|(n, c, m)| (n.to_string(), c, m));
+        let apps = group_apps(rows, 2);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(
+            (
+                apps[0].name.as_str(),
+                apps[0].processes,
+                apps[0].cpu,
+                apps[0].memory_bytes
+            ),
+            ("Google Chrome", 2, 15.0, 500)
+        );
+        assert_eq!(apps[1].name, "node");
+    }
+
+    #[test]
+    fn iflist2_sums_up_non_loopback() {
+        let rec = |flags: i32, i: u64, o: u64| {
+            let mut m = vec![0u8; 160];
+            m[..2].copy_from_slice(&160u16.to_ne_bytes());
+            m[3] = 0x12;
+            m[8..12].copy_from_slice(&flags.to_ne_bytes());
+            m[96..104].copy_from_slice(&i.to_ne_bytes());
+            m[104..112].copy_from_slice(&o.to_ne_bytes());
+            m
+        };
+        let mut buf = rec(0x1, 100, 10); // up
+        buf.extend(rec(0x9, 999, 999)); // loopback
+        buf.extend(rec(0x0, 999, 999)); // down
+        buf.extend(rec(0x1, 1 << 33, 5)); // up, beyond 32 bits
+        assert_eq!(parse_iflist2(&buf), Some([100 + (1 << 33), 15]));
+        assert_eq!(parse_iflist2(&[]), None);
+    }
+
+    #[test]
+    fn battery_bits() {
+        assert_eq!(signed_ma(4294966796), -500);
+        assert_eq!(signed_ma(-500), -500);
+        assert_eq!(signed_ma(1200), 1200);
+        let out = "Snapshots for disk /:\ncom.apple.TimeMachine.2026-01-01-000000.local\ncom.apple.TimeMachine.2026-01-02-000000.local\n";
+        assert_eq!(count_snapshots(out), 2);
     }
 }

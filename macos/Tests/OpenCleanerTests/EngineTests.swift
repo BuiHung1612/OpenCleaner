@@ -133,7 +133,7 @@ import Testing
     #expect(DashboardPage.suggestions(status: quiet, junkBytes: 1e9, devtoolsBytes: 0).isEmpty)
     let busy = JSON(["trash_size": 8e9, "disks": [["mount": "/", "total": 1e12, "used": 9.5e11]]])
     let tips = DashboardPage.suggestions(status: busy, junkBytes: 5e9, devtoolsBytes: 3e9)
-    #expect(tips.count == 3)
+    #expect(tips.count == 4)
     #expect(tips.first?.module == .spaceLens)
     #expect(tips.map(\.module).contains(.tool("clean")))
     #expect(tips.first { $0.symbol == "trash" }?.group == "trash")
