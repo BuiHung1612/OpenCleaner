@@ -290,7 +290,7 @@ jobs:
         run: |
           B=engine/target/aarch64-apple-darwin/release/oce
           ls -la $B
-          lldb --batch -o "run" -o "bt 15" -o "register read pc" -o "disassemble -p -c 4" -- $B run '{"op":"status"}' 2>&1 | cut -c1-240 | tail -45
+          lldb --batch -o "run" -k "bt 20" -k "quit" -- $B run '{"op":"status"}' 2>&1 | cut -c1-240 | tail -45
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 
