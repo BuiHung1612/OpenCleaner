@@ -289,9 +289,20 @@ jobs:
         continue-on-error: true
         run: |
           export RUST_BACKTRACE=full
-          echo "--- oce status"; "$RUNNER_TEMP/oce-macos" run '{"op":"status"}' 2>&1 | head -c 3000; echo "exit=$?"
-          echo "--- swift test filter"; swift test --package-path macos --filter engineReadsSystemStatus 2>&1 | tail -40
-          echo "--- swift test no-parallel"; swift test --package-path macos --no-parallel 2>&1 | tail -40
+          "$RUNNER_TEMP/oce-macos" run '{"op":"status"}' > "$RUNNER_TEMP/st.json" 2> "$RUNNER_TEMP/st.err"; echo "exit=$?"
+          head -c 1500 "$RUNNER_TEMP/st.json"; echo; head -c 3000 "$RUNNER_TEMP/st.err"
+          sleep 5; ls ~/Library/Logs/DiagnosticReports/ 2>&1 | head
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*oce* 2>/dev/null | head -1); do python3 - "$f" <<'PY'
+          import sys,json
+          t=open(sys.argv[1]).read().split("\n",1)
+          d=json.loads(t[1]) if len(t)>1 else {}
+          print(d.get("exception"), d.get("termination"))
+          for th in d.get("threads",[]):
+              if th.get("triggered"):
+                  for fr in th["frames"][:12]:
+                      print(fr.get("symbol"), fr.get("sourceFile"), fr.get("sourceLine"))
+          PY
+          done
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 
