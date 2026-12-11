@@ -288,9 +288,9 @@ jobs:
       - name: debug status crash
         continue-on-error: true
         run: |
-          B=engine/target/aarch64-apple-darwin/release/oce
-          ls -la $B
-          lldb --batch -o "run" -k "bt 20" -k "quit" -- $B run '{"op":"status"}' 2>&1 | cut -c1-240 | tail -45
+          cd engine
+          CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin oce --target-dir "$RUNNER_TEMP/dbg" 2>&1 | tail -2
+          lldb --batch -o "run" -k "bt 14" -k "quit" -- "$RUNNER_TEMP/dbg/release/oce" run '{"op":"status"}' 2>&1 | cut -c1-260 | rg "frame #" | head -20
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 
