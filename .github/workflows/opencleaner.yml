@@ -140,10 +140,27 @@ jobs:
           }
           # PostMessage, not SendKeys: works whether or not the window has the focus
           function Key($hwnd, $vk) {
-              [void][W]::PostMessage($hwnd, 0x0100, [IntPtr]$vk, [IntPtr]::Zero)  # WM_KEYDOWN
+              if (-not [W]::PostMessage($hwnd, 0x0100, [IntPtr]$vk, [IntPtr]::Zero)) {
+                  throw "Could not post key $vk"
+              }
               Start-Sleep -Milliseconds 300
           }
+          function Page($p, $hwnd, $name) {
+              $expected = "OpenCleaner - $name"
+              for ($i = 0; $i -lt 40; $i++) {
+                  Alive $p "while waiting for $name"
+                  $title = [W]::Title($hwnd)
+                  if ($title -ceq $expected) { return }
+                  Start-Sleep -Milliseconds 250
+              }
+              throw "Expected '$expected', got '$title'"
+          }
 
+          # Fixed language and no release prompts: the smoke test must exercise this binary.
+          $settings = 'HKCU:\Software\OpenCleaner'
+          New-Item -Path $settings -Force | Out-Null
+          Set-ItemProperty -Path $settings -Name 'Language' -Value 1 -Type DWord
+          Set-ItemProperty -Path $settings -Name 'CheckUpdates' -Value 0 -Type DWord
           $p = Start-Process -FilePath windows/target/release/OpenCleaner.exe -PassThru
           Start-Sleep -Seconds 8
           Alive $p 'within 8 seconds of starting'
@@ -163,17 +180,14 @@ jobs:
           Shot '01-dashboard'
 
           # sidebar order after the dashboard (pages.rs SECTIONS); the first Tab focuses Dashboard
-          $pages = 'System Junk', 'Installers', 'Project Junk', 'Developer Tools', 'Uninstaller', 'Startup Items', 'Space Lens', 'Large & Old Files', 'Duplicates', 'History', 'Settings'
+          $pages = 'System Junk', 'Installers', 'Project Junk', 'Developer Tools', 'Hidden Items', 'Uninstaller', 'Startup Items', 'Space Lens', 'Large & Old Files', 'Duplicates', 'History', 'Settings'
           Key $hwnd 0x09
           $n = 2
           foreach ($page in $pages) {
               Key $hwnd 0x09   # Tab: next sidebar entry
               Key $hwnd 0x0D   # Enter: open it
-              Start-Sleep -Seconds 2
-              Alive $p "on $page"
-              $title = [W]::Title($hwnd)
-              Write-Host "Page: '$title'"
-              if ($title -ne "OpenCleaner - $page") { Write-Host "::warning::expected page '$page', the window says '$title'" }
+              Page $p $hwnd $page
+              Write-Host "Page: '$page'"
               $file = '{0:d2}-{1}' -f $n, ($page -replace '[^A-Za-z]+', '-').ToLower()
               Shot $file
               $n++
@@ -189,8 +203,7 @@ jobs:
           Stop-Process -Id $p.Id
 
           # the same app in Vietnamese (Settings > General > Language), a few pages
-          New-Item -Path 'HKCU:\Software\OpenCleaner' -Force | Out-Null
-          Set-ItemProperty -Path 'HKCU:\Software\OpenCleaner' -Name 'Language' -Value 2 -Type DWord
+          Set-ItemProperty -Path $settings -Name 'Language' -Value 2 -Type DWord
           $p = Start-Process -FilePath windows/target/release/OpenCleaner.exe -PassThru
           Start-Sleep -Seconds 8
           Alive $p 'in Vietnamese'
@@ -198,9 +211,13 @@ jobs:
           [void][W]::SetForegroundWindow($hwnd)
           Shot 'vi-01-dashboard'
           Key $hwnd 0x09
-          Key $hwnd 0x09; Key $hwnd 0x0D; Start-Sleep -Seconds 2; Shot 'vi-02-system-junk'
-          foreach ($i in 1..10) { Key $hwnd 0x09 }   # System Junk to Settings in the sidebar
-          Key $hwnd 0x0D; Start-Sleep -Seconds 2; Shot 'vi-03-settings'
+          Key $hwnd 0x09; Key $hwnd 0x0D
+          Page $p $hwnd 'Rác hệ thống'
+          Shot 'vi-02-system-junk'
+          for ($i = 1; $i -lt $pages.Count; $i++) { Key $hwnd 0x09 }
+          Key $hwnd 0x0D
+          Page $p $hwnd 'Cài đặt'
+          Shot 'vi-03-settings'
           Alive $p 'at the end in Vietnamese'
           Stop-Process -Id $p.Id
       - uses: actions/upload-artifact@v7
@@ -285,6 +302,7 @@ jobs:
           name: oce-macos
           path: ${{ runner.temp }}/oce-macos
 
+      - run: python3 macos/Tests/install_script_test.py
       - run: swift test --package-path macos
       - run: macos/build.sh --universal
 
@@ -294,6 +312,12 @@ jobs:
           lipo -info $APP/Contents/MacOS/OpenCleaner
           codesign --verify --deep --strict $APP
           test -f $APP/Contents/Resources/tools.json
+
+      # Official releases must satisfy the same signer pin as the one-line installer.
+      # Tests and local builds can still use ad-hoc signatures.
+      - name: Verify installer trust for official releases
+        if: github.repository == 'BuiHung1612/OpenCleaner' && startsWith(github.ref, 'refs/tags/v')
+        run: sh install.sh --verify-release macos/build/OpenCleaner.app "$RUNNER_TEMP/oce-macos"
 
       # a disk image: the app next to an Applications shortcut, dragged across once
       - name: Disk image

@@ -73,19 +73,20 @@ struct Collect<'a> {
     roots: &'a [PathBuf],
     keep: &'a (dyn Fn(&Path, &Entry) -> bool + Sync),
     /// folders the user excluded in Settings: not looked into
-    excluded: Vec<PathBuf>,
+    policy: crate::guard::ScanExclusions,
     found: Mutex<Vec<Found>>,
 }
 
 impl Visitor for Collect<'_> {
+    fn policy(&self) -> Option<&crate::guard::ScanExclusions> { Some(&self.policy) }
+
     fn entry(&self, dir: &Path, tag: u32, e: &Entry) -> Option<u32> {
         let name = e.name.to_string_lossy();
         match e.kind {
             Kind::Dir
                 if !e.mount_point
                     && !name.starts_with('.')
-                    && !is_package(&name)
-                    && !self.excluded.contains(&dir.join(&e.name)) =>
+                    && !is_package(&name) =>
             {
                 Some(tag)
             }
@@ -110,12 +111,13 @@ fn collect(
     keep: &(dyn Fn(&Path, &Entry) -> bool + Sync),
     cancel: &AtomicBool,
 ) -> Vec<Found> {
+    let Ok(policy) = guard::ScanExclusions::load(ctx) else { return Vec::new(); };
     let mut seen = HashSet::new();
     let roots: Vec<PathBuf> = FOLDERS
         .iter()
         .map(|f| ctx.user_folder(f))
         .filter(|r| {
-            !guard::excluded(r, ctx)
+            !policy.blocks_root(r)
                 && fs::stat(r, Detail::Basic)
                     .is_ok_and(|e| e.kind == Kind::Dir && seen.insert((e.dev, e.ino)))
         })
@@ -123,7 +125,7 @@ fn collect(
     let visitor = Collect {
         roots: &roots,
         keep,
-        excluded: guard::exclusions(ctx),
+        policy,
         found: Mutex::new(Vec::new()),
     };
     walk::walk_tagged(
@@ -210,15 +212,22 @@ pub fn large_old(ctx: &Context, min_mib: u64, days: i64, cancel: &AtomicBool) ->
 pub fn duplicates(ctx: &Context, min_mib: u64, cancel: &AtomicBool) -> Vec<Pick> {
     let min = min_mib.max(1).saturating_mul(MIB);
     // an iCloud file not on this Mac would be downloaded to hash it: left out
-    let keep = |dir: &Path, e: &Entry| e.len >= min && !e.online_only && !dataless(&dir.join(&e.name));
+    let keep =
+        |dir: &Path, e: &Entry| e.len >= min && !e.online_only && !dataless(&dir.join(&e.name));
     // same size first (free), then the same first 64 KiB, then the whole content
     let mut by_len: HashMap<u64, Vec<Found>> = HashMap::new();
     let mut inodes = HashSet::new();
     for f in collect(ctx, &keep, cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         // a hard link is the same file, not a copy
         if inodes.insert((f.2.dev, f.2.ino)) {
             by_len.entry(f.2.len).or_default().push(f);
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
     }
     let mut hashes = HashCache::load(&ctx.data_dir);
     let mut picks = Vec::new();
@@ -226,9 +235,18 @@ pub fn duplicates(ctx: &Context, min_mib: u64, cancel: &AtomicBool) -> Vec<Pick>
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        for same_head in split_by(same_len, |f| hashes.get(f, HEAD)) {
-            for same in split_by(same_head, |f| hashes.get(f, FULL)) {
-                for set in confirm(same) {
+        for same_head in split_by(same_len, cancel, |f| hashes.get(f, HEAD, cancel)) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            for same in split_by(same_head, cancel, |f| hashes.get(f, FULL, cancel)) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                for set in confirm(same, cancel) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let n = picks.len(); // distinct per set: each set adds its picks
                     picks.extend(set_picks(set, ctx, n));
                 }
@@ -256,9 +274,16 @@ fn dataless(_path: &Path) -> bool {
 }
 
 /// Groups of two or more with the same key; unreadable files drop out.
-fn split_by(files: Vec<Found>, mut key: impl FnMut(&Found) -> Option<u64>) -> Vec<Vec<Found>> {
+fn split_by(
+    files: Vec<Found>,
+    cancel: &AtomicBool,
+    mut key: impl FnMut(&Found) -> Option<u64>,
+) -> Vec<Vec<Found>> {
     let mut groups: HashMap<u64, Vec<Found>> = HashMap::new();
     for f in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         if let Some(k) = key(&f) {
             groups.entry(k).or_default().push(f);
         }
@@ -332,7 +357,7 @@ impl HashCache {
     }
 
     /// The `which` hash of `f`: from the cache when the file is unchanged, else read.
-    fn get(&mut self, f: &Found, which: usize) -> Option<u64> {
+    fn get(&mut self, f: &Found, which: usize, cancel: &AtomicBool) -> Option<u64> {
         let e = &f.2;
         let key = (e.dev, e.ino, e.len, e.mtime);
         let cacheable = e.ino != 0 && e.mtime < self.hot_after;
@@ -347,7 +372,7 @@ impl HashCache {
                 return Some(h);
             }
         }
-        let h = hash(&f.0, (which == HEAD).then_some(HEAD_LEN))?;
+        let h = hash(&f.0, (which == HEAD).then_some(HEAD_LEN), cancel)?;
         if cacheable {
             self.new.entry(key).or_default()[which] = Some(h);
         }
@@ -379,62 +404,95 @@ pub fn files_hashed() -> usize {
     HASHED.with(|c| c.get())
 }
 
-fn hash(path: &Path, limit: Option<u64>) -> Option<u64> {
+const IO_CHUNK: usize = 1 << 20;
+
+fn hash(path: &Path, limit: Option<u64>, cancel: &AtomicBool) -> Option<u64> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     HASHED.with(|c| c.set(c.get() + 1));
     let file = std::fs::File::open(path).ok()?;
-    let mut reader: Box<dyn Read> = match limit {
-        Some(n) => Box::new(file.take(n)),
-        None => Box::new(file),
-    };
+    hash_reader(file, limit, cancel)
+}
+
+fn hash_reader(reader: impl Read, limit: Option<u64>, cancel: &AtomicBool) -> Option<u64> {
+    let limit = limit.unwrap_or(u64::MAX);
+    let mut reader = reader.take(limit);
     let mut h = std::hash::DefaultHasher::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
+    let mut buf = vec![0; limit.min(IO_CHUNK as u64) as usize];
+    while !cancel.load(Ordering::Relaxed) {
         let n = reader.read(&mut buf).ok()?;
         if n == 0 {
-            return Some(h.finish());
+            return (!cancel.load(Ordering::Relaxed)).then(|| h.finish());
         }
         h.write(&buf[..n]);
     }
+    // A prefix read during cancellation is never recorded as the hash of the file.
+    None
 }
 
-/// A hash match is not proof: compare the bytes against the first file of the set.
-fn confirm(mut same: Vec<Found>) -> Vec<Vec<Found>> {
-    let first = same.remove(0);
-    let (equal, other): (Vec<Found>, Vec<Found>) =
-        same.into_iter().partition(|f| same_bytes(&first.0, &f.0));
+/// A hash match is not proof: compare actual bytes. A cancelled or failed read
+/// cannot prove equality, and an interrupted group is never published as confirmed.
+fn confirm(mut same: Vec<Found>, cancel: &AtomicBool) -> Vec<Vec<Found>> {
     let mut out = Vec::new();
-    if !equal.is_empty() {
-        let mut set = vec![first];
-        set.extend(equal);
-        out.push(set);
-    }
-    if other.len() > 1 {
-        out.extend(confirm(other));
+    while same.len() > 1 && !cancel.load(Ordering::Relaxed) {
+        let mut entries = same.into_iter();
+        let first = entries.next().unwrap();
+        let mut equal = Vec::new();
+        let mut other = Vec::new();
+        for f in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return out;
+            }
+            if same_bytes(&first.0, &f.0, cancel) {
+                equal.push(f);
+            } else {
+                other.push(f);
+            }
+        }
+        if !equal.is_empty() && !cancel.load(Ordering::Relaxed) {
+            let mut set = Vec::with_capacity(equal.len() + 1);
+            set.push(first);
+            set.extend(equal);
+            out.push(set);
+        }
+        same = other;
     }
     out
 }
 
-fn same_bytes(a: &Path, b: &Path) -> bool {
-    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> bool {
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
         return false;
     };
-    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
-    loop {
-        let (Ok(na), Ok(nb)) = (read_full(&mut fa, &mut ba), read_full(&mut fb, &mut bb)) else {
+    same_contents(fa, fb, cancel)
+}
+
+fn same_contents(mut a: impl Read, mut b: impl Read, cancel: &AtomicBool) -> bool {
+    let (mut ba, mut bb) = (vec![0; IO_CHUNK], vec![0; IO_CHUNK]);
+    while !cancel.load(Ordering::Relaxed) {
+        let Ok(na) = read_full(&mut a, &mut ba, cancel) else {
+            return false;
+        };
+        let Ok(nb) = read_full(&mut b, &mut bb, cancel) else {
             return false;
         };
         if na != nb || ba[..na] != bb[..nb] {
             return false;
         }
         if na == 0 {
-            return true;
+            return !cancel.load(Ordering::Relaxed);
         }
     }
+    false
 }
 
-fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+fn read_full(f: &mut impl Read, buf: &mut [u8], cancel: &AtomicBool) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match f.read(&mut buf[n..])? {
             0 => break,
             k => n += k,
@@ -470,4 +528,53 @@ fn set_picks(mut set: Vec<Found>, ctx: &Context, id: usize) -> Vec<Pick> {
             p
         })
         .collect()
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    // Cancellation is triggered inside the first successful read. A second read
+    // would fail the test, without large files, real I/O, threads, or timing bounds.
+    struct StopAfterRead<'a> {
+        cancel: &'a AtomicBool,
+        bytes: usize,
+    }
+    impl Read for StopAfterRead<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                !self.cancel.swap(true, Ordering::Relaxed),
+                "read after cancellation"
+            );
+            let n = dst.len().min(self.bytes);
+            dst[..n].fill(7);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn hashing_cancelled_midstream_has_no_digest() {
+        let cancel = AtomicBool::new(false);
+        let input = StopAfterRead {
+            cancel: &cancel,
+            bytes: IO_CHUNK,
+        };
+        assert_eq!(hash_reader(input, None, &cancel), None);
+    }
+
+    #[test]
+    fn byte_confirmation_stops_on_a_short_read_or_between_files() {
+        for n in [27, IO_CHUNK] {
+            let cancel = AtomicBool::new(false);
+            let a = StopAfterRead {
+                cancel: &cancel,
+                bytes: n,
+            };
+            let b = StopAfterRead {
+                cancel: &cancel,
+                bytes: n,
+            };
+            assert!(!same_contents(a, b, &cancel));
+        }
+    }
 }

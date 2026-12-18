@@ -84,6 +84,8 @@ struct DashboardPage: View {
                     }
                 }
 
+                StorageGoalCard()
+
                 let tips = Self.suggestions(status: s, junkBytes: junk.phase == .review ? junk.selectedBytes : nil,
                                             devtoolsBytes: devtools.reclaimable)
                 if !tips.isEmpty { suggestions(tips) }
@@ -275,7 +277,7 @@ struct DashboardPage: View {
         return load > cores ? String(localized: "Load average high: more work than cores") : String(localized: "Load average is normal")
     }
 
-    /// Unknown size: macOS hides the Trash from apps without Full Disk Access.
+    /// An unavailable measurement does not prove a particular privacy grant is off.
     private func trashTile(_ size: Double?) -> some View {
         let value = switch size {
         case nil: "—"
@@ -283,21 +285,9 @@ struct DashboardPage: View {
         case let n: bytes(n)
         }
         return Tile(title: String(localized: "Trash"), icon: "trash", value: value, fraction: nil,
-                    detail: stream.trashLoading ? String(localized: "Measuring…") : size == nil ? String(localized: "Needs Full Disk Access") : nil) {
-            if size == nil && !stream.trashLoading {
-                // where the user grants it; the reading works after the app is reopened
-                Button(String(localized: "Grant Access…"), action: openFullDiskAccess).buttonStyle(.link).font(.app(13))
-            } else {
-                Button(String(localized: "Open Trash"), action: openTrash).buttonStyle(.link).font(.app(13))
-            }
+                    detail: stream.trashLoading ? String(localized: "Measuring…") : size == nil ? String(localized: "Trash size unavailable") : nil) {
+            Button(String(localized: "Open Trash"), action: openTrash).buttonStyle(.link).font(.app(13))
         }
-    }
-}
-
-/// System Settings › Privacy & Security › Full Disk Access.
-func openFullDiskAccess() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-        NSWorkspace.shared.open(url)
     }
 }
 
@@ -352,7 +342,7 @@ struct HistoryPage: View {
     @State private var log: String?
     @State private var error: String?
     @State private var putBackNote: String?
-    /// sessions (by start time) whose skipped and failed items are shown
+    /// Sessions (by ledger identity) whose skipped and failed items are shown.
     @State private var opened: Set<String> = []
 
     /// The engine logs a session per tool run; show the tool's own name.
@@ -375,8 +365,8 @@ struct HistoryPage: View {
             if !months.isEmpty { monthly }
             ScrollView {
                 VStack(spacing: 4) {
-                    ForEach(Array((sessions ?? []).enumerated()), id: \.offset) { _, s in
-                        let key = "\(s.started_unix.double ?? 0)-\(s.command.string ?? "")-\(s.items.double ?? 0)-\(s.bytes.double ?? 0)"
+                    ForEach(Array((sessions ?? []).enumerated()), id: \.offset) { index, s in
+                        let key = s.run_id.string ?? "row-\(index)"
                         let problems = s.problems.array
                         VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -387,7 +377,13 @@ struct HistoryPage: View {
                                 Text(verbatim: Self.when(s)).font(.app(12)).foregroundStyle(.dim)
                             }
                             Spacer()
-                            Text("\(Int(s.items.double ?? 0)) items · \(bytes(s.bytes.double))").monospacedDigit()
+                            if let moved = s.trashed_bytes.double, moved > 0 {
+                                Text("\(Int(s.items.double ?? 0)) items moved to the Trash (\(bytes(moved))).").monospacedDigit()
+                            } else if let slimmed = s.slimmed_bytes.double, slimmed > 0 {
+                                Text("Intel code removed: \(bytes(slimmed))").monospacedDigit()
+                            } else {
+                                Text("\(Int(s.items.double ?? 0)) items · \(bytes(s.bytes.double))").monospacedDigit()
+                            }
                             // a run where everything failed (an app that needs admin rights) says so
                             if let failed = s.failed.double, failed > 0 {
                                 Text("\(Int(failed)) failed").monospacedDigit().foregroundStyle(Color.warn)
@@ -779,6 +775,7 @@ private struct CleaningSettings: View {
             if reply.ok.bool {
                 exclusions = reply.paths.strings
                 exclusionsError = nil
+                NotificationCenter.default.post(name: .openCleanerExclusionsChanged, object: nil)
             }
         }
     }

@@ -288,8 +288,11 @@ fn candidates(args: &Value) -> Result<Value, String> {
 fn tilde(v: &Value) -> Value {
     match v {
         Value::String(s) => {
-            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
-            match (home.ok().filter(|h| !h.is_empty()), s.strip_prefix('~')) {
+            if !s.starts_with('~') {
+                return v.clone();
+            }
+            let home = crate::context::Context::home_from_env().ok().and_then(|p| p.into_os_string().into_string().ok());
+            match (home, s.strip_prefix('~')) {
                 (Some(h), Some(rest)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
                     json!(format!("{}{rest}", h.trim_end_matches(['/', '\\'])))
                 }
@@ -430,9 +433,7 @@ mod tests {
 
     #[test]
     fn tilde_means_home() {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap();
+        let home = crate::context::Context::home_from_env().unwrap().to_string_lossy().into_owned();
         let h = home.trim_end_matches(['/', '\\']);
         assert_eq!(tilde(&json!("~")), json!(h));
         assert_eq!(tilde(&json!("~/x")), json!(format!("{h}/x")));

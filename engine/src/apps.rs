@@ -52,13 +52,16 @@ pub fn list(_ctx: &Context, _running: &Running) -> Vec<App> {
 
 #[cfg(not(windows))]
 pub fn list(ctx: &Context, running: &Running) -> Vec<App> {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
     let mut apps = Vec::new();
     for dir in app_dirs(ctx) {
+        if policy.blocks_root(&dir) { continue; }
         let Ok(items) = std::fs::read_dir(&dir) else {
             continue;
         };
         for item in items.flatten() {
             let path = item.path();
+            if policy.blocks_root(&path) { continue; }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -66,7 +69,7 @@ pub fn list(ctx: &Context, running: &Running) -> Vec<App> {
                 continue;
             }
             if path.extension().is_some_and(|e| e == "app") {
-                if let Some(app) = read_app(&path, running) {
+                if !policy.overlaps_tree(&path) && let Some(app) = read_app(&path, running) {
                     apps.push(app);
                 }
             } else if dir == Path::new("/Applications") {
@@ -75,7 +78,7 @@ pub fn list(ctx: &Context, running: &Running) -> Vec<App> {
                     continue;
                 };
                 for sub in inner.flatten().map(|e| e.path()) {
-                    if sub.extension().is_some_and(|e| e == "app")
+                    if !policy.overlaps_tree(&sub) && sub.extension().is_some_and(|e| e == "app")
                         && std::fs::symlink_metadata(&sub).is_ok_and(|m| m.is_dir())
                         && let Some(app) = read_app(&sub, running)
                     {
@@ -276,6 +279,8 @@ const LEFTOVERS: &[(&str, &str)] = &[
 
 /// The app bundle (to the Trash) and everything it left in the Library, as picks.
 pub fn uninstall_picks(app: &App, ctx: &Context, cancel: &AtomicBool) -> Vec<Pick> {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
+    if policy.overlaps_tree(&app.path) { return Vec::new(); }
     let mut picks = Vec::new();
     let root = app.path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let mut bundle = Pick::new(app.path.clone(), root, Purpose::Uninstall, Action::Trash);
@@ -303,7 +308,7 @@ pub fn uninstall_picks(app: &App, ctx: &Context, cancel: &AtomicBool) -> Vec<Pic
             .flat_map(|d| named_in(d, last, value.0, value.1))
             .collect();
         for path in found {
-            if !seen.insert(path.clone()) {
+            if policy.overlaps_tree(&path) || !seen.insert(path.clone()) {
                 continue;
             }
             let root = path.parent().unwrap_or(&ctx.home).to_path_buf();

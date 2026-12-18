@@ -25,7 +25,9 @@ final class DevToolsModel {
 
     func clean() async {
         working = true
-        outcome = await Engine.ask(["op": "devtools_clean", "items": Array(selected)])
+        var request: [String: Any] = ["op": "devtools_clean", "items": Array(selected)]
+        if let target = listing.docker_target.raw { request["docker_target"] = target }
+        outcome = await Engine.ask(request)
         working = false
         await load()
     }

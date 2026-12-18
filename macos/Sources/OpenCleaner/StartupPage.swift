@@ -109,10 +109,9 @@ struct StartupPage: View {
             heading("Permissions")
             if permissions.needs_full_disk_access.bool {
                 HStack {
-                    Text("Seeing which apps hold permissions needs Full Disk Access for OpenCleaner.")
+                    Text("OpenCleaner could not read app privacy settings. You can check its Full Disk Access in System Settings.")
                         .font(.app(12)).foregroundStyle(.dim)
-                    Button("Open Privacy & Security") { open("com.apple.preference.security?Privacy_AllFiles") }
-                        .buttonStyle(.link)
+                    MacPermissionButton(area: .fullDiskAccess)
                 }
                 .padding(.horizontal, 12)
             } else {

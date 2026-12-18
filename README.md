@@ -13,7 +13,7 @@ The engine is OpenCleaner's own, written in Rust (`engine/`) and linked into the
 curl -fsSL https://raw.githubusercontent.com/BuiHung1612/OpenCleaner/main/install.sh | sh
 ```
 
-[`install.sh`](install.sh) downloads `OpenCleaner.dmg`, checks the app's signature and copies it to `/Applications` (an older copy goes to the Trash). Or download `OpenCleaner.dmg` from [Releases](https://github.com/BuiHung1612/OpenCleaner/releases) and drag the app onto Applications: the app is not notarized, so the first launch of a browser download needs **System Settings → Privacy & Security → Open Anyway** once. After that the app updates itself.
+[`install.sh`](install.sh) downloads `OpenCleaner.dmg`, verifies it against the official signing certificate and stages it before an atomic replacement in `/Applications`. An older copy goes to the Trash, or is kept in the staging folder if the Trash refuses it. Or download `OpenCleaner.dmg` from [Releases](https://github.com/BuiHung1612/OpenCleaner/releases) and drag the app onto Applications: the app is not notarized, so the first launch of a browser download needs **System Settings → Privacy & Security → Open Anyway** once. After that the app updates itself.
 
 Or with Homebrew:
 
@@ -47,7 +47,7 @@ The Windows app is one executable: native Win32 painted with GDI+ (the same grad
 `.github/workflows/opencleaner.yml` tests the engine on macOS and Windows, builds the universal (Apple Silicon + Intel) macOS app and the Windows app on every pull request and every release tag (a push to `main` alone builds nothing), and uploads `OpenCleaner.dmg` (macOS: drag the app onto Applications) and `OpenCleaner.exe` (Windows: runs as is) as workflow artifacts.
 
 - **Release:** bump `VERSION`, commit, then push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. CI checks the tag matches `VERSION`, then creates a GitHub Release with `OpenCleaner.dmg` and `OpenCleaner.exe`.
-- **Signing (optional, recommended):** run `macos/make-signing-cert.sh` once to create the fixed self-signed identity "OpenCleaner Code Signing", then `macos/make-signing-cert.sh --secrets OWNER/REPO` to upload `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` and `MACOS_SIGN_ID`. A fixed signature keeps Full Disk Access granted across updates; ad-hoc builds lose it every release. It does not remove the first-launch Gatekeeper prompt (right-click → Open); that needs a Developer ID and notarization, not set up yet. Back up `~/.opencleaner-signing`: losing it means users grant access again once.
+- **Signing (required for official release tags; optional for local builds and PRs):** run `macos/make-signing-cert.sh` once to create the fixed self-signed identity "OpenCleaner Code Signing", then `macos/make-signing-cert.sh --secrets OWNER/REPO` to upload `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` and `MACOS_SIGN_ID`. A fixed signature keeps Full Disk Access granted across updates; ad-hoc builds lose it every release. It does not remove the first-launch Gatekeeper prompt (right-click → Open); that needs a Developer ID and notarization, not set up yet. Back up `~/.opencleaner-signing`: losing it means users grant access again once.
 
 ## AI agents (MCP)
 

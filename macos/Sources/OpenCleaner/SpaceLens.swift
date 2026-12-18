@@ -50,8 +50,11 @@ struct SpaceEntry: Sendable, Identifiable {
     let path: String
     let name: String
     let size: Double
+    /// Unrounded byte count from the scan; Double is only for the map.
+    let measuredBytes: UInt64?
     let isDir: Bool
     let selectable: Bool
+    let trashToken: String?
     let cleanable: Bool
     let scanStatus: String?
     /// The many smaller files of the folder as one row: no file of its own, never opened.
@@ -72,9 +75,11 @@ struct SpaceEntry: Sendable, Identifiable {
         symbol = nil
         note = nil
         name = rest ? String(localized: "\(Int(json.files.double ?? 0)) smaller files") : json.displayName
+        measuredBytes = json.size.string.flatMap(UInt64.init)
         size = json.size.double ?? 0
         isDir = json.is_dir.bool
-        selectable = json.selectable.bool
+        trashToken = json.trash_token.string
+        selectable = json.selectable.bool && trashToken != nil
         cleanable = json.cleanable.bool
         scanStatus = json.scan_status.string
     }
@@ -84,8 +89,10 @@ struct SpaceEntry: Sendable, Identifiable {
         path = base?.path ?? "\u{0}" + name
         self.name = name
         self.size = size
+        measuredBytes = nil
         isDir = false
         selectable = false
+        trashToken = nil
         cleanable = false
         scanStatus = "complete"
         rest = false
@@ -175,12 +182,16 @@ final class SpaceLensModel {
     var volume: Volume?
     /// folders opened so far; `nil` is the startup disk overview
     var stack: [String?] = []
-    var selection: Set<String> = []
+    private(set) var selection: [String: String] = [:]
     var error: String?
     /// After a move to the Trash: how many items went.
     var trashed = 0
+    private(set) var undoItems: [TrashReceipt] = []
     var trashError: String?
+    private(set) var permissionHelp: [MacPermissionArea] = []
     private(set) var removing = false
+    private(set) var checkingRemoval = false
+    private var checkedReviewID: UUID?
     private(set) var trashProcessed = 0
     private(set) var trashTotal = 0
     private(set) var isLoading = false
@@ -210,7 +221,9 @@ final class SpaceLensModel {
     var entries: [SpaceEntry] { stack.last.flatMap { cache[$0 ?? ""]?.entries } ?? [] }
     var bubbles: [BubbleItem] { stack.last.flatMap { cache[$0 ?? ""]?.bubbles } ?? [] }
     var selectedSize: Double {
-        entries.filter { selection.contains($0.path) }.map(\.size).reduce(0, +)
+        entries.filter { entry in
+            selection[entry.path] != nil && selection[entry.path] == entry.trashToken
+        }.map(\.size).reduce(0, +)
     }
 
     func scan(_ v: Volume) {
@@ -231,9 +244,10 @@ final class SpaceLensModel {
     func open(_ path: String?) {
         guard !removing else { return }
         stack.append(path)
-        selection = []
+        selection = [:]
         trashed = 0
         trashError = nil
+        permissionHelp = []
         load(path)
     }
 
@@ -241,9 +255,10 @@ final class SpaceLensModel {
         guard !removing, !stack.isEmpty, beginNavigation() else { return }
         cancelScan()
         stack.removeLast()
-        selection = []
+        selection = [:]
         trashed = 0
         trashError = nil
+        permissionHelp = []
         if stack.isEmpty {
             volume = nil
             Task { await refreshVolumes() }
@@ -255,7 +270,7 @@ final class SpaceLensModel {
         cancelScan()
         stack = []
         volume = nil
-        selection = []
+        selection = [:]
         Task { await refreshVolumes() }
     }
 
@@ -277,6 +292,7 @@ final class SpaceLensModel {
         job?.cancel()
         job = nil
         generation = UUID()
+        checkedReviewID = nil
         for key in live { cache[key] = nil }
         live = []
         isLoading = false
@@ -313,19 +329,6 @@ final class SpaceLensModel {
         job = Task {
             defer { PerformanceTrace.signposter.endInterval("SpaceLens.load", interval) }
             do {
-                // Both previous-session and in-memory results are previews, never proof of freshness.
-                if !force, cache[key] == nil {
-                    let old = await ResultCache.read(Self.cacheKey(key))
-                    guard generation == token, !Task.isCancelled else { return }
-                    // Large disk caches wait for the bounded engine preview, then the full result.
-                    if let old, (old.json.entries.raw as? [Any])?.count ?? 0 <= 150 {
-                        let snapshot = await SpaceSnapshot.prepare(old.json)
-                        guard generation == token, !Task.isCancelled else { return }
-                        cache[key] = snapshot
-                        scannedAt[key] = old.date
-                        stale[key] = old.date
-                    }
-                }
                 var result = JSON(nil)
                 let request: [String: Any] = key.isEmpty ? ["op": "space"] : ["op": "space", "path": key]
                 for await event in Engine.run(request, latestOnly: true) {
@@ -350,72 +353,142 @@ final class SpaceLensModel {
                 let snapshot = await SpaceSnapshot.prepare(result)
                 guard generation == token, !Task.isCancelled else { return }
                 cache[key] = snapshot
-                selection.formIntersection(Set(snapshot.entries.filter(\.selectable).map(\.path)))
+                if !selection.isEmpty {
+                    var retained: [String: String] = [:]
+                    for entry in snapshot.entries {
+                        if let token = entry.trashToken, selection[entry.path] == token {
+                            retained[entry.path] = token
+                        }
+                    }
+                    selection = retained
+                }
                 scannedAt[key] = Date()
                 stale[key] = nil
                 live.remove(key)
-                await ResultCache.write(result, for: Self.cacheKey(key))
-                guard generation == token, !Task.isCancelled else { return }
                 isLoading = false
             } catch {
                 guard generation == token, !Task.isCancelled else { return }
-                if live.remove(key) != nil { cache[key] = nil }
+                live.remove(key)
+                cache[key] = nil
+                stale[key] = nil
+                selection = [:]
                 self.error = error.localizedDescription
                 isLoading = false
             }
         }
     }
 
-    private static func cacheKey(_ key: String) -> [String] { ["space", key] }
+    func exclusionsChanged() {
+        cancelScan()
+        cache = [:]
+        scannedAt = [:]
+        stale = [:]
+        live = []
+        selection = [:]
+        error = nil
+        if active && !removing && !stack.isEmpty { load(stack.last ?? nil, force: true) }
+    }
+
+    func toggle(_ entry: SpaceEntry) {
+        guard !removing, !isLoading, entry.selectable, let token = entry.trashToken else { return }
+        checkedReviewID = nil
+        selection[entry.path] = selection[entry.path] == token ? nil : token
+        trashError = nil
+        permissionHelp = []
+    }
+
+    /// Read-only preflight. Even an entirely blocked selection has an explanation to review.
+    func checkRemoval() async -> SpaceTrashReview? {
+        guard active, !removing, !checkingRemoval, !isLoading, !selection.isEmpty else { return nil }
+        let reviewed = selection
+        let scan = generation
+        let checkingID = UUID()
+        checkedReviewID = checkingID
+        checkingRemoval = true
+        trashError = nil
+        permissionHelp = []
+        defer { checkingRemoval = false }
+        let snapshot = entries
+        let (candidate, failure) = await Task.detached(priority: .userInitiated) {
+            let items = reviewed.sorted { $0.key < $1.key }.map { ["path": $0.key, "trash_token": $0.value] }
+            let reply = await Engine.ask(["op": "trash_check", "items": items])
+            return (SpaceTrashReview(reply: reply, generation: scan, selection: reviewed, entries: snapshot), reply.error.string)
+        }.value
+        guard active, !Task.isCancelled, checkedReviewID == checkingID, generation == scan, selection == reviewed else { return nil }
+        guard let review = candidate else {
+            trashError = failure ?? String(localized: "The selected items could not be verified. Scan again before moving anything.")
+            return nil
+        }
+        checkedReviewID = review.id
+        return review
+    }
+
+    func isCurrent(_ review: SpaceTrashReview) -> Bool {
+        active && !removing && !checkingRemoval && !isLoading && checkedReviewID == review.id
+            && generation == review.generation && selection == review.selection
+    }
 
     struct EngineFailure: LocalizedError {
         let errorDescription: String?
     }
-    /// Moves one item to the Trash. macOS *copies* what it cannot remove (read-only or
-    /// protected volumes) into the Trash and still reports success: that copy is taken
-    /// back out and the move counts as failed.
-    nonisolated static func moveToTrash(_ path: String) -> Bool {
-        // never ask macOS to move what cannot move: it may copy it into the Trash first
-        let parent = (path as NSString).deletingLastPathComponent
-        let volume = try? URL(fileURLWithPath: parent).resourceValues(forKeys: [.volumeIsReadOnlyKey])
-        guard FileManager.default.isWritableFile(atPath: parent), volume?.volumeIsReadOnly != true else { return false }
-        var result: NSURL?
-        do {
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &result)
-        } catch {
-            return false
+    /// Selected items go through the engine so the reviewed identity and exclusions are
+    /// checked by the same code on both platforms. A fake mover may be injected by tests.
+    func removeSelected(_ review: SpaceTrashReview, moveToTrash: (@Sendable (String) -> Bool)? = nil) async {
+        guard !review.ready.isEmpty else { return }
+        guard isCurrent(review) else {
+            if active && !removing {
+                trashError = String(localized: "The scan or selection changed. Close this review and check again.")
+            }
+            return
         }
-        guard FileManager.default.fileExists(atPath: path) else { return true }
-        if let copy = result?.path,
-           copy.split(separator: "/").contains(where: { $0 == ".Trash" || $0 == ".Trashes" }) {
-            try? FileManager.default.removeItem(atPath: copy)
-        }
-        return false
-    }
-
-    /// Selected items go to the Trash (recoverable), never deleted outright.
-    func removeSelected(moveToTrash: @escaping @Sendable (String) -> Bool = { SpaceLensModel.moveToTrash($0) }) async {
-        guard !removing, !isLoading else { return }
-        let removable = Set(entries.filter(\.selectable).map(\.path))
-        let paths = selection.intersection(removable).sorted()
-        guard !paths.isEmpty else { return }
+        let picks = review.ready.map { (key: $0.entry.path, value: $0.token) }
+        checkedReviewID = nil
         cancelScan()
         removing = true
         var failed: [String] = []
         trashProcessed = 0
-        trashTotal = paths.count
+        trashTotal = picks.count
         trashed = 0
+        undoItems = []
         trashError = nil
-        for path in paths {
-            let moved = await withCheckedContinuation { reply in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    reply.resume(returning: moveToTrash(path))
+        permissionHelp = []
+        if let moveToTrash {
+            for (path, _) in picks {
+                let moved = await withCheckedContinuation { reply in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        reply.resume(returning: moveToTrash(path))
+                    }
+                }
+                if moved { trashed += 1 } else { failed.append((path as NSString).lastPathComponent) }
+                trashProcessed += 1
+            }
+        } else {
+            let items = picks.map { ["path": $0.key, "trash_token": $0.value] }
+            var finished = false
+            for await event in Engine.run(["op": "trash_paths", "items": items]) {
+                switch event.event.string {
+                case "trash_progress":
+                    trashProcessed = Int(event.processed.double ?? 0)
+                    trashed = Int(event.removed.double ?? 0)
+                case "removed":
+                    finished = true
+                    failed = event.failures.strings
+                    undoItems = TrashReceipt.parse(event.undo)
+                    permissionHelp = MacPermissionArea.list(event.permission_hints)
+                case "error":
+                    if let error = event.error.string { failed.append(error) }
+                default: break
                 }
             }
-            if moved { trashed += 1 } else { failed.append((path as NSString).lastPathComponent) }
-            trashProcessed += 1
+            if !finished && failed.isEmpty {
+                failed.append(String(localized: "The operation did not finish."))
+            }
         }
-        selection = []
+        // Keep unchanged blocked items available for another review. Never restore a
+        // selection cleared by an exclusion change while these moves were running.
+        if selection == review.selection {
+            selection = Dictionary(uniqueKeysWithValues: review.blocked.map { ($0.entry.path, $0.token) })
+        }
         trashError = failed.isEmpty ? nil : String(localized: "Could not move to Trash: \(failed.joined(separator: ", "))")
         cache = [:]
         scannedAt = [:]
@@ -437,7 +510,7 @@ final class Hover {
 struct SpaceLensPage: View {
     let model: SpaceLensModel
     @State private var hover = Hover()
-    @State private var confirming = false
+    @State private var trashReview: SpaceTrashReview?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -452,6 +525,9 @@ struct SpaceLensPage: View {
         .task { await model.resume() }
         .onDisappear { model.pause() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Coming back from a permission pane must not replace the visible consent
+            // snapshot. “Check again” obtains a new review; the move always rechecks.
+            guard trashReview == nil, !model.checkingRemoval else { return }
             Task { await model.refreshIfVisible() }
         }
         // a folder dragged in from Finder opens here
@@ -463,11 +539,19 @@ struct SpaceLensPage: View {
             model.openDropped(url.path)
             return true
         }
-        .confirmationDialog(
-            String(localized: "Move \(model.selection.count) items (\(bytes(model.selectedSize))) to the Trash?"),
-            isPresented: $confirming
-        ) {
-            Button(String(localized: "Move to Trash"), role: .destructive) { Task { await model.removeSelected() } }
+        .sheet(item: $trashReview) { review in
+            SpaceTrashReviewSheet(review: review, current: model.isCurrent(review), checking: model.checkingRemoval) {
+                trashReview = nil
+            } recheck: {
+                Task {
+                    let replacement = await model.checkRemoval()
+                    // Cancel/Escape while checking must not reopen a dismissed sheet.
+                    if trashReview?.id == review.id { trashReview = replacement }
+                }
+            } confirm: {
+                trashReview = nil
+                Task { await model.removeSelected(review) }
+            }
         }
     }
 
@@ -520,11 +604,23 @@ struct SpaceLensPage: View {
                 }
                 .font(.app(13)).padding(12).glassPanel(radius: 12)
             }
-            if let failure = model.trashError { ErrorBanner(message: failure) }
+            if let failure = model.trashError {
+                VStack(alignment: .leading, spacing: 8) {
+                    ErrorBanner(message: failure)
+                    if !model.permissionHelp.isEmpty {
+                        HStack {
+                            ForEach(model.permissionHelp) { MacPermissionButton(area: $0) }
+                        }
+                    }
+                }
+            }
             if model.trashed > 0 && !model.removing {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(model.trashed) items moved to the Trash.").font(.app(13, weight: .medium))
-                    TrashNote()
+                    Text("Moving to Trash does not free space until it is emptied.")
+                        .font(.app(13)).foregroundStyle(.dim)
+                    TrashUndo(model.undoItems) { model.load(model.stack.last ?? nil, force: true) }
+                        .id(model.undoItems)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .glassPanel(radius: 16)
@@ -555,10 +651,6 @@ struct SpaceLensPage: View {
                             Text("Some folders could not be read fully; sizes are at least this big.")
                                 .font(.app(12)).foregroundStyle(.dim)
                                 .multilineTextAlignment(.center)
-                            if model.entries.contains(where: \.denied), !PermissionsSettings.hasFullDiskAccess() {
-                                // Full Disk Access is the user's to give, in System Settings
-                                Button(String(localized: "Grant Access…"), action: openFullDiskAccess).buttonStyle(.pill)
-                            }
                         }
                     }
                 }
@@ -593,13 +685,9 @@ struct SpaceLensPage: View {
                 ForEach(model.entries) { e in
                     EntryRow(
                         entry: e,
-                        selected: model.selection.contains(e.path),
+                        selected: model.selection[e.path] != nil && model.selection[e.path] == e.trashToken,
                         hover: hover,
-                        toggle: {
-                            guard !model.removing, e.selectable else { return }
-                            let p = e.path
-                            if model.selection.contains(p) { model.selection.remove(p) } else { model.selection.insert(p) }
-                        },
+                        toggle: { model.toggle(e) },
                         open: { if e.isDir { model.open(e.path) } }
                     )
                 }
@@ -622,10 +710,12 @@ struct SpaceLensPage: View {
             ActionBar {
                 EmptyView()
             } center: {
-                if model.removing { BigButton(title: "", busy: true) {} }
+                if model.removing || model.checkingRemoval { BigButton(title: "", busy: true) {} }
                 else if !model.selection.isEmpty {
-                    BigButton(title: String(localized: "Move to Trash")) { confirming = true }
-                        .disabled(model.isLoading)
+                    BigButton(title: String(localized: "Move to Trash")) {
+                        Task { trashReview = await model.checkRemoval() }
+                    }
+                    .disabled(model.isLoading)
                 }
             } trailing: {
                 if !model.selection.isEmpty {
@@ -709,10 +799,7 @@ struct EntryRow: View {
                 } else if entry.cleanable {
                     Text("Safe to clean").font(.app(12)).foregroundStyle(Color.ok)
                 } else if entry.denied {
-                    // with Full Disk Access what is left needs administrator rights
-                    Text(PermissionsSettings.hasFullDiskAccess()
-                         ? "Partly measured: some system folders are off limits"
-                         : "Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
+                    Text("Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
                 } else if entry.scanStatus == "partial" {
                     Text("Partly measured").font(.app(12)).foregroundStyle(.dim)
                 }

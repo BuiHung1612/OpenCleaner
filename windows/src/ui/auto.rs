@@ -73,8 +73,8 @@ pub fn check_alerts(hwnd: HWND) {
         if watch && due("AlertBinLast") && let Some(bin) = recycle_bin_bytes().filter(|&b| b > limit) {
             lines.push(("AlertBinLast", format!("The Recycle Bin holds {}", bytes(Some(bin)))));
         }
-        if watch && due("AlertDownloadsLast") {
-            let downloads = oc_engine::context::Context::from_env().user_folder("Downloads");
+        if watch && due("AlertDownloadsLast") && let Ok(ctx) = oc_engine::context::Context::from_env() {
+            let downloads = ctx.user_folder("Downloads");
             let reply = super::jobs::call(serde_json::json!({"op": "size", "paths": [downloads]}));
             if let Some(size) = reply["events"][0]["report"]["bytes"].as_f64().filter(|&b| b > limit) {
                 lines.push(("AlertDownloadsLast", format!("Downloads holds {}", bytes(Some(size)))));

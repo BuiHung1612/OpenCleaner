@@ -97,30 +97,55 @@ pub fn check_user_file(ctx: &Context, path: &Path, dir: &Path) -> Result<(), Ref
     Ok(())
 }
 
-/// Writes the history lines of an item turned off (`trashed`: where its file went;
-/// `reg_type`: a Run value's registry type).
-fn record(ctx: &Context, item: &Item, trashed: Option<PathBuf>, reg_type: Option<u32>) {
-    let mut ledger = ledger::Writer::open(ctx);
-    let now = ledger::now();
+/// Construct the recovery record while the original is still known.
+fn recovery_record(item: &Item, session: u64, trashed: Option<PathBuf>, reg_type: Option<u32>) -> Line {
     let stamp = trashed.as_deref().and_then(guard::stamp);
-    ledger.write(&Line::Startup {
-        session: now,
+    Line::Startup {
+        session,
         path: item.path.clone(),
         label: item.label.clone(),
         program: item.program.clone(),
         trashed,
         stamp,
         reg_type,
-    });
+    }
+}
+
+fn record_session(ledger: &mut ledger::Writer, now: u64) {
     ledger.write(&Line::Session {
         id: now,
         command: "startup".into(),
         started: now,
-        finished: now,
+        finished: ledger::now(),
         items: 1,
         bytes: 0,
         failed: 0,
     });
+}
+
+/// Records files that went to the Trash. If logging fails they can still be restored there.
+fn record(ctx: &Context, item: &Item, trashed: Option<PathBuf>) {
+    let mut ledger = ledger::Writer::open(ctx);
+    let now = ledger::now();
+    ledger.write(&recovery_record(item, now, trashed, None));
+    record_session(&mut ledger, now);
+}
+
+/// Registry values do not have a Trash. Do not remove one until its undo record is durable.
+#[cfg(any(windows, test))]
+fn record_run_change(
+    ctx: &Context,
+    item: &Item,
+    kind: u32,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut ledger = ledger::Writer::open(ctx);
+    let now = ledger::now();
+    ledger.write_durable(&recovery_record(item, now, None, Some(kind)))
+        .map_err(|e| format!("Could not save startup recovery information; not changed: {e}"))?;
+    change()?;
+    record_session(&mut ledger, now);
+    Ok(())
 }
 
 /// What OpenCleaner turned off, oldest first, the latest record of each item only, with
@@ -193,6 +218,47 @@ mod tests {
         assert_eq!(restore_type(None, "%TEMP%\\x.exe"), 2, "old line: guessed");
         assert_eq!(restore_type(None, "C:\\x.exe"), 1);
         assert_eq!(restore_type(Some(7), "C:\\x.exe"), 1, "never another type");
+    }
+
+    #[test]
+    fn registry_change_requires_durable_recovery_and_only_logs_success_afterward() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!(
+            "oc-startup-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let ctx = Context { home: dir.clone(), vars: Default::default(), data_dir: data_dir.clone() };
+        let item = Item {
+            name: "Example".into(),
+            path: "fake-registry-path".into(),
+            label: "Example".into(),
+            program: "%HOME%/example.exe".into(),
+            scope: "user",
+            enabled: true,
+        };
+        // The recovery path is unavailable, even if the test runs with elevated permissions.
+        std::fs::write(&data_dir, b"not a directory").unwrap();
+        let failed = record_run_change(&ctx, &item, 2, || panic!("must not touch registry"));
+        assert!(failed.is_err());
+        std::fs::remove_file(&data_dir).unwrap();
+
+        record_run_change(&ctx, &item, 2, || {
+            assert!(matches!(
+                ledger::lines(&ctx).next(),
+                Some(Line::Startup { program, reg_type: Some(2), .. }) if program == item.program
+            ));
+            assert!(ledger::sessions(&ctx, 5)["sessions"].as_array().unwrap().is_empty());
+            Ok(())
+        }).unwrap();
+        assert_eq!(ledger::sessions(&ctx, 5)["sessions"][0]["items"], 1);
+
+        let failed = record_run_change(&ctx, &item, 2, || Err("changed externally".into()));
+        assert_eq!(failed, Err("changed externally".into()));
+        assert_eq!(ledger::sessions(&ctx, 5)["sessions"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -271,14 +337,15 @@ mod mac {
         })
     }
 
-    fn list_dir(dir: &Path, scope: &'static str) -> Vec<Item> {
+    fn list_dir(dir: &Path, scope: &'static str, policy: &guard::ScanExclusions) -> Vec<Item> {
+        if policy.blocks_root(dir) { return Vec::new(); }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut items: Vec<Item> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "plist"))
+            .filter(|p| !policy.blocks_root(p) && p.extension().is_some_and(|e| e == "plist"))
             .filter_map(|p| read_plist(&p, scope))
             .collect();
         items.sort_by_key(|i| i.name.to_lowercase());
@@ -286,9 +353,10 @@ mod mac {
     }
 
     pub fn list(ctx: &Context) -> Vec<Item> {
-        let mut out = list_dir(&agents_dir(ctx), "user");
+        let Ok(policy) = guard::ScanExclusions::load(ctx) else { return Vec::new(); };
+        let mut out = list_dir(&agents_dir(ctx), "user", &policy);
         for dir in ["/Library/LaunchAgents", "/Library/LaunchDaemons"] {
-            out.extend(list_dir(Path::new(dir), "system"));
+            out.extend(list_dir(Path::new(dir), "system", &policy));
         }
         // the same job installed twice (an agent and a daemon, or user and system): once
         let mut seen = std::collections::HashSet::new();
@@ -309,7 +377,7 @@ mod mac {
             .arg(path)
             .output();
         let trashed = crate::trash::move_to_trash(path).map_err(|e| e.to_string())?;
-        record(ctx, &item, trashed, None);
+        record(ctx, &item, trashed);
         Ok(())
     }
 
@@ -644,13 +712,14 @@ mod win {
         out
     }
 
-    fn folder(dir: &Path, scope: &'static str, root: HKEY) -> Vec<Item> {
+    fn folder(dir: &Path, scope: &'static str, root: HKEY, policy: &guard::ScanExclusions) -> Vec<Item> {
+        if policy.blocks_root(dir) { return Vec::new(); }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
         entries
             .flatten()
-            .filter(|e| !e.file_name().eq_ignore_ascii_case("desktop.ini"))
+            .filter(|e| !policy.blocks_root(&e.path()) && !e.file_name().eq_ignore_ascii_case("desktop.ini"))
             .map(|e| {
                 let label = e.file_name().to_string_lossy().into_owned();
                 Item {
@@ -671,9 +740,10 @@ mod win {
     }
 
     pub fn list(ctx: &Context) -> Vec<Item> {
+        let Ok(policy) = guard::ScanExclusions::load(ctx) else { return Vec::new(); };
         let mut out = run_values(HKEY_CURRENT_USER, 0, "user", HKCU_RUN);
         if let Some(dir) = startup_dir(ctx) {
-            out.extend(folder(&dir, "user", HKEY_CURRENT_USER));
+            out.extend(folder(&dir, "user", HKEY_CURRENT_USER, &policy));
         }
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             let shown = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -688,7 +758,7 @@ mod win {
         }
         if let Some(data) = ctx.vars.get("PROGRAMDATA") {
             let dir = data.join("Microsoft\\Windows\\Start Menu\\Programs\\StartUp");
-            out.extend(folder(&dir, "system", HKEY_LOCAL_MACHINE));
+            out.extend(folder(&dir, "system", HKEY_LOCAL_MACHINE, &policy));
         }
         out
     }
@@ -699,25 +769,28 @@ mod win {
         if path == Path::new(HKCU_RUN) {
             let (program, kind) =
                 value_typed(HKEY_CURRENT_USER, RUN, label).ok_or("no such startup item")?;
-            let (sub, name) = (wide(RUN), wide(label));
-            let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ptr()) };
-            if rc != ERROR_SUCCESS {
-                return Err(format!("the registry refused (error {rc})"));
-            }
-            record(
-                ctx,
-                &Item {
-                    name: label.into(),
-                    path: path.into(),
-                    label: label.into(),
-                    program,
-                    scope: "user",
-                    enabled: true,
-                },
-                None,
-                Some(kind),
-            );
-            return Ok(());
+            let item = Item {
+                name: label.into(),
+                path: path.into(),
+                label: label.into(),
+                program,
+                scope: "user",
+                enabled: true,
+            };
+            return record_run_change(ctx, &item, kind, || {
+                // The program that owns it could have updated it while the journal synced.
+                if !value_typed(HKEY_CURRENT_USER, RUN, label)
+                    .is_some_and(|(value, ty)| value == item.program && ty == kind)
+                {
+                    return Err("the startup item changed; refresh and try again".into());
+                }
+                let (sub, name) = (wide(RUN), wide(label));
+                let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ptr()) };
+                if rc != ERROR_SUCCESS {
+                    return Err(format!("the registry refused (error {rc})"));
+                }
+                Ok(())
+            });
         }
         let dir = startup_dir(ctx).ok_or("no Startup folder")?;
         check_user_file(ctx, path, &dir)?;
@@ -733,7 +806,6 @@ mod win {
                 scope: "user",
                 enabled: true,
             },
-            None,
             None,
         );
         Ok(())

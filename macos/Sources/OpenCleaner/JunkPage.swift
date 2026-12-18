@@ -8,7 +8,7 @@ final class JunkModel {
 
     private(set) var phase = Phase.idle
     /// The latest plan summary from the engine (partial while scanning, at most ~10 a second).
-    private(set) var plan = JSON(nil) { didSet { Self.itemsMemo = [:] } }
+    private(set) var plan = JSON(nil) { didSet { itemsMemo = [:] } }
     var selected: Set<String> = []
     /// items unticked inside a selected rule (paths)
     var excluded: Set<String> = []
@@ -53,7 +53,7 @@ final class JunkModel {
 
     /// What goes of a ticked rule: all of it, less the items unticked inside it.
     func selectedBytes(of rule: JSON) -> Double {
-        let items = Self.items(rule)
+        let items = self.items(rule)
         guard !items.isEmpty else { return rule.bytes.double ?? 0 }
         return items.filter { !excluded.contains($0.path) }
             .map { parts.bytes($0.path, whole: $0.bytes) }.reduce(0, +)
@@ -62,16 +62,16 @@ final class JunkModel {
     /// The items a rule found, biggest first (as the engine lists them).
     /// Parsed once per plan: the review reads a rule's items many times per redraw (sizes,
     /// sorting, ticks), and each read re-wrapped every [path, bytes] pair.
-    static func items(_ rule: JSON) -> [(path: String, bytes: Double)] {
+    func items(_ rule: JSON) -> [(path: String, bytes: Double)] {
         let raw = rule.paths.array
-        guard let id = rule.id.string else { return parse(raw) }
+        guard let id = rule.id.string else { return Self.parse(raw) }
         if let hit = itemsMemo[id], hit.count == raw.count { return hit.items }
-        let items = parse(raw)
+        let items = Self.parse(raw)
         itemsMemo[id] = (raw.count, items)
         return items
     }
 
-    private static var itemsMemo: [String: (count: Int, items: [(path: String, bytes: Double)])] = [:]
+    @ObservationIgnored private var itemsMemo: [String: (count: Int, items: [(path: String, bytes: Double)])] = [:]
 
     private static func parse(_ raw: [JSON]) -> [(path: String, bytes: Double)] {
         raw.compactMap { pair in
@@ -83,7 +83,7 @@ final class JunkModel {
 
     func toggleRule(_ rule: JSON) {
         guard let id = rule.id.string else { return }
-        let paths = Set(Self.items(rule).map(\.path))
+        let paths = Set(self.items(rule).map(\.path))
         if selected.contains(id) && paths.isDisjoint(with: excluded) && !paths.contains(where: parts.isPartial) {
             selected.remove(id)
         } else {
@@ -116,14 +116,14 @@ final class JunkModel {
         if !selected.contains(id) {
             // ticking one item of an unticked rule: that item only
             selected.insert(id)
-            excluded.formUnion(Self.items(rule).map(\.path).filter { $0 != path })
+            excluded.formUnion(self.items(rule).map(\.path).filter { $0 != path })
         } else if excluded.contains(path) {
             excluded.remove(path)
         } else {
             excluded.insert(path)
-            if Self.items(rule).allSatisfy({ excluded.contains($0.path) }) {
+            if self.items(rule).allSatisfy({ excluded.contains($0.path) }) {
                 selected.remove(id)
-                excluded.subtract(Self.items(rule).map(\.path))
+                excluded.subtract(self.items(rule).map(\.path))
             }
         }
     }
@@ -183,6 +183,16 @@ final class JunkModel {
         }
     }
 
+    /// This model belongs to a separate, scoped Dashboard sheet: no regular scan, inherited
+    /// selection, rule defaults, or group tick runs as a consequence of opening it.
+    func reviewStorageGoal(_ preview: StorageGoalPreview) {
+        guard phase == .idle else { return }
+        reset()
+        tickGroup = nil
+        plan = preview.plan
+        phase = .review
+    }
+
     func clean() {
         let selected = activeSelection
         guard let planID = plan.plan.double, !selected.isEmpty else { return }
@@ -191,7 +201,7 @@ final class JunkModel {
         cleanProgress = JSON(nil)
         job = Task {
             var final = JSON(nil)
-            let chosen = Set(rules.filter { selected.contains($0.id.string ?? "") }.flatMap { Self.items($0).map(\.path) })
+            let chosen = Set(rules.filter { selected.contains($0.id.string ?? "") }.flatMap { self.items($0).map(\.path) })
                 .subtracting(excluded)
             let request: [String: Any] = [
                 "op": "clean", "plan": Int(planID), "rules": Array(selected), "skip": Array(excluded),
@@ -236,6 +246,7 @@ final class JunkModel {
 struct JunkPage: View {
     let tool: Tool
     let model: JunkModel
+    var goalOnly = false
     @State private var confirming = false
     @State private var filter = ListFilter()
 
@@ -254,10 +265,10 @@ struct JunkPage: View {
         }
         .padding(.horizontal, Layout.side)
         .confirmationDialog(
-            String(localized: "Remove \(bytes(model.selectedBytes)) of junk? This cannot be undone."),
+            String(localized: "Permanently delete the selected junk? Estimated space freed: \(bytes(model.selectedBytes)). This cannot be undone."),
             isPresented: $confirming
         ) {
-            Button(String(localized: "Clean"), role: .destructive) { model.clean() }
+            Button(String(localized: "Delete Permanently"), role: .destructive) { model.clean() }
         } message: {
             Text("Cleaned items skip the Trash.")
         }
@@ -305,7 +316,7 @@ struct JunkPage: View {
                         allOn: !ids.isEmpty && ids.allSatisfy(model.selected.contains),
                         risky: rules.filter { !model.selected.contains($0.id.string ?? "") && !$0.default.bool }.count,
                         select: { model.selected.formUnion(ids) },
-                        deselect: { model.selected.subtract(ids); model.excluded.subtract(rules.flatMap { JunkModel.items($0).map(\.path) }) })
+                        deselect: { model.selected.subtract(ids); model.excluded.subtract(rules.flatMap { model.items($0).map(\.path) }) })
                 }
             }
             ScrollView {
@@ -353,13 +364,13 @@ struct JunkPage: View {
 
     /// A rule stays when its title or one of its items matches the search.
     private func shownRules(_ group: JSON) -> [JSON] {
-        filter.sorted(group.rules.array.filter { filter.matches(tr($0.title.string ?? "")) || JunkModel.items($0).contains { filter.matches($0.path) } },
+        filter.sorted(group.rules.array.filter { filter.matches(tr($0.title.string ?? "")) || model.items($0).contains { filter.matches($0.path) } },
                       name: { tr($0.title.string ?? "") }, size: { $0.bytes.double ?? 0 })
     }
 
     /// All of a rule's items when its title matches, else the items whose path does.
     private func shownItems(_ rule: JSON) -> [(path: String, bytes: Double)] {
-        let all = JunkModel.items(rule)
+        let all = model.items(rule)
         let items = filter.matches(tr(rule.title.string ?? "")) ? all : all.filter { filter.matches($0.path) }
         return filter.sorted(items, name: { URL(fileURLWithPath: $0.path).lastPathComponent }, size: \.bytes)
     }
@@ -368,7 +379,7 @@ struct JunkPage: View {
         let id = rule.id.string ?? ""
         let ready = rule.status.string == "ready" && model.phase == .review
         let on = model.selected.contains(id)
-        let items = JunkModel.items(rule)
+        let items = model.items(rule)
         let partial = on && items.contains { model.excluded.contains($0.path) || model.parts.isPartial($0.path) }
         let open = model.expanded.contains(id)
         return VStack(alignment: .leading, spacing: 2) {
@@ -472,6 +483,15 @@ struct JunkPage: View {
                     }
                     if (o.failed.double ?? 0) > 0 {
                         Text("\(Int(o.failed.double ?? 0)) items could not be removed").foregroundStyle(Color.warn)
+                        if let first = o.first_failure.string {
+                            Text(verbatim: first)
+                                .foregroundStyle(Color.warn)
+                                .font(.app(12))
+                                .textSelection(.enabled)
+                        }
+                        if let area = MacPermissionArea(o.first_failure_permission) {
+                            MacPermissionButton(area: area)
+                        }
                     }
                 }
                 .font(.app(15, weight: .medium))
@@ -487,7 +507,7 @@ struct JunkPage: View {
 
     private var bar: some View {
         ActionBar {
-            if model.phase == .review || model.phase == .done {
+            if !goalOnly && (model.phase == .review || model.phase == .done) {
                 Button(String(localized: "Start Over")) { model.reset() }.buttonStyle(.pill)
             }
         } center: {
@@ -495,10 +515,11 @@ struct JunkPage: View {
             case .idle: BigButton(title: String(localized: "Scan"), returnKey: true) { model.scan() }
             case .scanning, .cleaning: BigButton(title: "", busy: true) {}
             case .review:
-                BigButton(title: String(localized: "Clean")) { confirming = true }
+                BigButton(title: String(localized: "Delete Permanently")) { confirming = true }
                     .disabled(model.selectedBytes == 0)
                     .opacity(model.selectedBytes == 0 ? 0.5 : 1)
-            case .done: BigButton(title: String(localized: "Scan"), returnKey: true) { model.scan() }
+            case .done:
+                if !goalOnly { BigButton(title: String(localized: "Scan"), returnKey: true) { model.scan() } }
             }
         } trailing: {
             if model.phase == .scanning {
@@ -513,6 +534,7 @@ struct JunkPage: View {
 /// How far a removal is: a bar over the items, the one being removed now, bytes freed.
 struct RemovalProgress: View {
     let progress: JSON
+    var retained = false
 
     var body: some View {
         let p = progress
@@ -526,7 +548,11 @@ struct RemovalProgress: View {
                         .lineLimit(1).truncationMode(.middle).help(current)
                 }
                 Spacer()
-                Text("\(Int(done)) of \(Int(total)) · \(bytes(p.bytes.double ?? 0)) freed").monospacedDigit()
+                if retained {
+                    Text("\(Int(done)) of \(Int(total))").monospacedDigit()
+                } else {
+                    Text("\(Int(done)) of \(Int(total)) · \(bytes(p.bytes.double ?? 0)) freed").monospacedDigit()
+                }
             }
             .font(.app(12)).foregroundStyle(.dim)
         }

@@ -8,6 +8,9 @@
 //! measurement runs. The plan itself, and so what `execute` removes and reports as freed,
 //! always comes from that exact measurement.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod goal;
+
 use crate::context::Context;
 use crate::fs::Kind;
 use crate::guard::{self, Identity};
@@ -252,18 +255,18 @@ pub fn scan_with(
 
     let id = NEXT_PLAN.fetch_add(1, Ordering::Relaxed);
     let summary = summarize(id, set, summaries, false, cancel);
+    store_plan(Plan { id, rules: set.rules.clone(), items });
+    summary
+}
+
+fn store_plan(plan: Plan) {
     let mut plans = PLANS.lock().unwrap();
-    plans.push(Plan {
-        id,
-        rules: set.rules.clone(),
-        items,
-    });
+    plans.push(plan);
     // a plan stays valid while its review is open; other scans (other tools, other
     // windows) must not push it out, so keep plenty and drop the oldest
     if plans.len() > MAX_PLANS {
         plans.remove(0);
     }
-    summary
 }
 
 /// How long a scan's sizes are shown on the next one (they are replaced within seconds).
@@ -442,6 +445,8 @@ pub struct Outcome {
     pub skipped: u64,
     pub failed: u64,
     pub first_failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_failure_permission: Option<crate::trash::PermissionHint>,
     pub cancelled: bool,
     /// The item being worked on now (progress events only).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -542,9 +547,11 @@ pub fn execute(
                 }
                 Err(e) => {
                     out.failed += 1;
-                    let msg = e.to_string();
-                    out.first_failure
-                        .get_or_insert_with(|| format!("{}: {msg}", item.path.display()));
+                    let msg = crate::trash::removal_error(&item.path, &e);
+                    if out.first_failure.is_none() {
+                        out.first_failure = Some(format!("{}: {msg}", item.path.display()));
+                        out.first_failure_permission = crate::trash::permission_hint(&item.path, &ctx.home, &e);
+                    }
                     ("failed", Some(msg), 0)
                 }
             },
@@ -583,49 +590,61 @@ fn remove(path: &Path, kind: Kind) -> std::io::Result<()> {
             if e.kind() != std::io::ErrorKind::PermissionDenied {
                 return Err(e);
             }
-            make_writable(path);
-            std::fs::remove_dir_all(path)
+            #[cfg(target_os = "macos")]
+            crate::trash::trash_preflight(path)?;
+            if make_writable(path) {
+                std::fs::remove_dir_all(path)
+            } else {
+                Err(e)
+            }
         }),
         _ => std::fs::remove_file(path),
     }
 }
 
-/// Adds the owner's write permission to `dir` and every folder under it, without
-/// following symlinks: each folder is opened with O_NOFOLLOW and changed through that
-/// handle, so a folder swapped for a link meanwhile is not changed, nor what it points to.
-/// The tree is about to be removed, so the added permission is not put back.
-fn make_writable(dir: &Path) {
+/// Retry support for user-owned caches that intentionally omit owner-write.
+/// Do not change modes to try to fix ownership, macOS protection, or a read-only volume.
+fn make_writable(dir: &Path) -> bool {
+    let mut changed = false;
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let Ok(handle) = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(dir)
         else {
-            return;
+            return false;
         };
-        if let Ok(meta) = handle.metadata() {
+        let Ok(meta) = handle.metadata() else { return false; };
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false; // never alter a tree owned by someone else
+        }
+        let mode = meta.mode();
+        if mode & 0o700 == 0o500 {
             let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o700);
-            let _ = handle.set_permissions(perms);
+            perms.set_mode(mode | 0o200); // already readable/searchable; add only owner write
+            changed = handle.set_permissions(perms).is_ok();
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+        let Ok(meta) = std::fs::symlink_metadata(dir) else { return false; };
         if !meta.is_dir() || meta.file_type().is_symlink() {
-            return;
+            return false;
         }
         let mut perms = meta.permissions();
-        // Windows: clears the read-only attribute (macOS sets the mode above)
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = std::fs::set_permissions(dir, perms);
+        if perms.readonly() {
+            // Windows: clears the read-only attribute.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            changed = std::fs::set_permissions(dir, perms).is_ok();
+        }
     }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            make_writable(&e.path());
+            changed |= make_writable(&e.path());
         }
     }
+    changed
 }

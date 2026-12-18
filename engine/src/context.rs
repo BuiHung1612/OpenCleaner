@@ -14,11 +14,24 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn from_env() -> Context {
+    /// Never derive removal roots or the settings location from an absent, relative or
+    /// filesystem-root home. Keep the user's spelling for UI/rule paths, but check the
+    /// resolved directory too (a link to the filesystem root is not a usable home).
+    pub fn home_from_env() -> Result<PathBuf, &'static str> {
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(key).map(PathBuf::from)
+            .ok_or("user home directory is unavailable")?;
+        if !crate::rules::is_clean_path(&home) || home.parent().is_none()
+            || !std::fs::canonicalize(&home).is_ok_and(|real| real.parent().is_some() && real.is_dir())
+        {
+            return Err("user home directory is not a usable absolute, non-root directory");
+        }
+        Ok(home)
+    }
+
+    pub fn from_env() -> Result<Context, &'static str> {
         let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-        let home = var("HOME")
-            .or_else(|| var("USERPROFILE"))
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = Self::home_from_env()?;
         let mut vars = HashMap::new();
         for k in [
             "LOCALAPPDATA",
@@ -27,7 +40,7 @@ impl Context {
             "USERPROFILE",
             "ProgramData",
         ] {
-            if let Some(v) = var(k) {
+            if let Some(v) = var(k).filter(|p| crate::rules::is_clean_path(p) && p.parent().is_some()) {
                 vars.insert(k.to_ascii_uppercase(), v);
             }
         }
@@ -45,11 +58,11 @@ impl Context {
                 vars.insert((*key).into(), p);
             }
         }
-        Context {
+        Ok(Context {
             home,
             vars,
             data_dir,
-        }
+        })
     }
 
     /// One of the user's own folders ("Desktop", "Documents", "Downloads"…): where Windows
