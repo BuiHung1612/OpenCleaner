@@ -4,6 +4,15 @@ param([Parameter(Mandatory=$true)][int]$AppProcessId)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $hwnd = (Get-Process -Id $AppProcessId).MainWindowHandle
+if ($hwnd -eq [IntPtr]::Zero) { throw 'OpenCleaner has no main window' }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class UiaSmokeWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+}
+'@
 
 function Node([string]$Name, [System.Windows.Automation.ControlType]$Role) {
     $nameCondition = [System.Windows.Automation.PropertyCondition]::new(
@@ -35,15 +44,32 @@ $select = [System.Windows.Automation.SelectionItemPattern]::Pattern
 $toggle = [System.Windows.Automation.TogglePattern]::Pattern
 $invoke = [System.Windows.Automation.InvokePattern]::Pattern
 
-# A sidebar page is selectable, has an actual focus target, and changes the page.
+# UIA SetFocus is not a request to take foreground focus from another program.
+# Prove its effect in the target app: Enter after focusing History must navigate
+# from Settings to History, not activate the previously focused control.
+if ((Get-Process -Id $AppProcessId).MainWindowTitle -ne 'OpenCleaner - Settings') {
+    throw 'The UIA smoke test must start on Settings'
+}
 $history = Node 'History' $tab
+if (-not $history.Current.IsKeyboardFocusable) { throw 'History is not keyboard focusable' }
 $history.SetFocus()
-Wait-Until { [System.Windows.Automation.AutomationElement]::FocusedElement.Current.Name -eq 'History' } 'native focus on History'
-$history.GetCurrentPattern($select).Select()
-Wait-Until { (Get-Process -Id $AppProcessId).MainWindowTitle -eq 'OpenCleaner - History' } 'History selection'
+if ([UiaSmokeWindow]::GetForegroundWindow() -eq $hwnd) {
+    Wait-Until {
+        [UiaSmokeWindow]::GetForegroundWindow() -ne $hwnd -or $history.Current.HasKeyboardFocus
+    } 'History HasKeyboardFocus while the main window has foreground focus'
+}
+if (-not [UiaSmokeWindow]::PostMessageW($hwnd, 0x0100, [IntPtr]13, [IntPtr]::Zero)) {
+    throw 'Could not send Enter to the app'
+}
+Wait-Until { (Get-Process -Id $AppProcessId).MainWindowTitle -eq 'OpenCleaner - History' } 'Enter opened History after UIA SetFocus'
+Write-Host 'UIA focus and keyboard activation passed.'
+
 (Node 'Settings' $tab).GetCurrentPattern($select).Select()
+Wait-Until { (Get-Process -Id $AppProcessId).MainWindowTitle -eq 'OpenCleaner - Settings' } 'Settings selection'
 $cleaning = Node 'Cleaning' $tab
 $cleaning.GetCurrentPattern($select).Select()
+Wait-Until { $cleaning.GetCurrentPattern($select).Current.IsSelected } 'Cleaning tab selected'
+Write-Host 'UIA page and settings tab selection passed.'
 $fast = Node 'Faster scans' $checkbox
 $pattern = $fast.GetCurrentPattern($toggle)
 $old = $pattern.Current.ToggleState
