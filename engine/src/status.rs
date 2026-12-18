@@ -6,6 +6,13 @@ use serde::Serialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+// Process Doctor needs this one system value without collecting disks or changing
+// the Dashboard's sampling baseline.
+#[cfg(target_os = "macos")]
+pub(crate) use platform::memory_pressure;
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn memory_pressure() -> Option<String> { None }
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
     pub hardware: Hardware,
@@ -629,6 +636,17 @@ mod platform {
         encrypted: bool,
     }
 
+    pub(crate) fn memory_pressure() -> Option<String> {
+        sysctl_value::<i32>("kern.memorystatus_vm_pressure_level").map(|l| {
+            match l {
+                4.. => "critical",
+                2.. => "warning",
+                _ => "normal",
+            }
+            .to_string()
+        })
+    }
+
     pub fn memory() -> Memory {
         let total: u64 = sysctl_value("hw.memsize").unwrap_or(0);
         let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -656,14 +674,6 @@ mod platform {
         };
         let vm_ok = |v: u64| (rc == 0).then_some(v * page);
         let swap = sysctl_value::<SwapUsage>("vm.swapusage");
-        let pressure = sysctl_value::<i32>("kern.memorystatus_vm_pressure_level").map(|l| {
-            match l {
-                4.. => "critical",
-                2.. => "warning",
-                _ => "normal",
-            }
-            .to_string()
-        });
         Memory {
             total,
             used,
@@ -679,7 +689,7 @@ mod platform {
             cached: vm_ok(vm.external_page_count as u64 + vm.purgeable_count as u64),
             swap_used: swap.map(|s| s.used),
             swap_total: swap.map(|s| s.total),
-            pressure,
+            pressure: memory_pressure(),
             compression_ratio: (rc == 0)
                 .then(|| {
                     compression_ratio(

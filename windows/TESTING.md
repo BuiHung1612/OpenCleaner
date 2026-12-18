@@ -2,7 +2,7 @@
 
 CI builds the app, runs the unit tests and a smoke test: it starts `OpenCleaner.exe`, checks
 that the window shows, opens every page from the keyboard and saves screenshots (the
-`OpenCleaner-windows-screenshots` artifact of the `windows-app` job). It never clicks, cleans or
+`OpenCleaner-windows-screenshots` artifact of the `windows-app` job). It invokes safe navigation and toggles one reversible preference. It never cleans or
 removes anything. Use this list on a real PC before a release. Use a test user account, or
 at least a folder you can lose, for the steps that remove files.
 
@@ -111,3 +111,9 @@ Run the whole list once on each.
 
 - [ ] If the app ever quits unexpectedly, the next start offers to report it on GitHub, with the
       crash log from `%LOCALAPPDATA%\OpenCleaner\crash.log`.
+
+## Accessibility
+
+- [ ] In Windows Settings → Accessibility → Contrast themes select a dark and a light theme, then customize its selection color. Switch themes while the same page is open: the entire page, controls and title bar should update. With a checked row, verify the check mark and the keyboard focus ring remain distinct. Turn the theme off; the normal glass appearance should return.
+- [ ] With Narrator and separately NVDA, traverse the sidebar and Settings, read the Dashboard values, and select a checkbox in a disposable scan. Confirm names, localized labels, state and focus match what is drawn. A partially selected folder should announce a mixed checkbox. Use Tab to scroll to more Space Lens rows. Open a removal confirmation and choose Cancel; no files should change.
+- CI exercises the native UI Automation tree on the Windows runner via `check-uia.ps1`: names, roles, focus, selected page, a reversible preference toggle and a safe navigation button. This is not a substitute for listening with a screen reader.

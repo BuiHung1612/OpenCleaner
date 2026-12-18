@@ -19,6 +19,8 @@ final class PicksModel {
     /// Items in list order, grouped by what they belong to (an app, a project…).
     private(set) var groups: [(name: String, indexes: [Int])] = []
     var selected: Set<Int> = []
+    var filter = ListFilter()
+    var only: String?
     var parts = Parts()
     private(set) var outcome = JSON(nil)
     private(set) var progress = JSON(nil)
@@ -47,7 +49,11 @@ final class PicksModel {
     }
 
     func toggleOpen(_ p: String) {
-        parts.toggleOpen(p) { [weak self] kids in self?.parts.children[p] = kids }
+        let generation = list.plan.double
+        parts.toggleOpen(p) { [weak self] kids in
+            guard let self, self.phase == .review, self.list.plan.double == generation else { return }
+            self.parts.children[p] = kids
+        }
     }
 
     static func grouped(_ items: [JSON]) -> [(name: String, indexes: [Int])] {
@@ -64,6 +70,9 @@ final class PicksModel {
     func find(_ request: [String: Any]) {
         job?.cancel()
         phase = .finding
+        only = nil
+        filter = ListFilter()
+        selected = []
         list = JSON(nil)
         parts = Parts()
         error = nil
@@ -83,28 +92,38 @@ final class PicksModel {
                 phase = .idle
                 return
             }
-            list = found
-            selected = Set(items.indices.filter { items[$0].preselect.bool })
-            phase = .review
+            finishFind(found)
         }
     }
 
-    func act() {
-        guard let plan = list.plan.double, !selected.isEmpty else { return }
+    func finishFind(_ found: JSON) {
+        list = found
+        selected = Set(items.indices.filter { items[$0].preselect.bool })
+        phase = .review
+    }
+
+    func beginReview() -> PicksApproval? {
+        let review = approval()
+        if review == nil { error = String(localized: "The selection could not be verified. Scan again before continuing.") }
+        return review
+    }
+
+    @discardableResult
+    func act(_ approved: PicksApproval,
+             using run: @escaping ([String: Any]) -> AsyncStream<JSON> = { Engine.run($0, latestOnly: true) })
+        -> Task<Void, Never>? {
+        guard approval() == approved else {
+            if phase == .review { error = String(localized: "The selection changed. Review it again before continuing.") }
+            return nil
+        }
         job?.cancel()
         phase = .acting
+        error = nil
         progress = JSON(nil)
         job = Task {
             var final = JSON(nil)
-            // folders opened with only some children ticked: those children only
-            let byPath = Dictionary(selected.map { (path($0), $0) }, uniquingKeysWith: { a, _ in a })
-            let chosen = parts.request(byPath.keys)
-            let request: [String: Any] = [
-                "op": "remove", "plan": Int(plan), "items": selected.sorted(),
-                "parts": Dictionary(uniqueKeysWithValues: chosen.compactMap { key, kids in byPath[key].map { ("\($0)", kids) } }),
-            ]
             var shown = Date.distantPast
-            for await event in Engine.run(request, latestOnly: true) {
+            for await event in run(approved.request) {
                 switch event.event.string {
                 case "progress" where Date().timeIntervalSince(shown) >= JunkModel.progressInterval:
                     progress = event
@@ -113,10 +132,12 @@ final class PicksModel {
                 default: break
                 }
             }
+            guard !Task.isCancelled else { return }
             if let message = final.error.string { error = message }
             outcome = final
             phase = .done
         }
+        return job
     }
 
     func stop() {
@@ -128,6 +149,8 @@ final class PicksModel {
     func reset() {
         stop()
         phase = .idle
+        only = nil
+        filter = ListFilter()
         list = JSON(nil)
         outcome = JSON(nil)
         selected = []
@@ -210,33 +233,31 @@ enum PickText {
 
 /// The checkbox list of a pick list, grouped.
 struct PicksList: View {
-    let model: PicksModel
-    @State private var filter = ListFilter()
-    /// the one section shown (nil: all)
-    @State private var only: String?
+    @Bindable var model: PicksModel
 
     var body: some View {
         VStack(spacing: 10) {
             if model.phase == .review {
                 if let error = model.error { ErrorBanner(message: error) }
                 if !model.items.isEmpty {
-                    FilterBar(filter: $filter)
+                    FilterBar(filter: $model.filter)
                     HStack(alignment: .center, spacing: 10) {
-                        GroupFilter(options: groupOptions, only: $only)
+                        GroupFilter(options: groupOptions, only: $model.only)
                         Spacer(minLength: 0)
-                        let rows = shown.flatMap(\.indexes)
+                        let rows = model.shown.flatMap(\.indexes)
+                        let plan = model.list.plan.double
                         SelectAllButton(
                             allOn: !rows.isEmpty && rows.allSatisfy(model.selected.contains),
                             risky: rows.filter { !model.selected.contains($0) && model.items[$0].preselect.bool != true }.count,
-                            select: { model.selected.formUnion(rows) },
-                            deselect: { model.selected.subtract(rows) })
+                            select: { model.setShown(rows, on: true, forPlan: plan) },
+                            deselect: { model.setShown(rows, on: false, forPlan: plan) })
+                            .disabled(rows.isEmpty)
                     }
+                    HiddenSelectionNotice(selected: model.selected.count, hidden: model.hiddenCount, deselectHidden: model.deselectHidden)
                 }
             }
             list
         }
-        // a new list has other sections
-        .onChange(of: model.groups.map(\.name)) { if let o = only, !model.groups.contains(where: { $0.name == o }) { only = nil } }
     }
 
     private var groupOptions: [GroupFilter.Option] {
@@ -246,19 +267,8 @@ struct PicksList: View {
         }
     }
 
-    /// Groups keep the engine's order; the filter picks and orders the rows inside each.
-    private var shown: [(name: String, indexes: [Int])] {
-        let items = model.items
-        return model.groups.filter { only == nil || $0.name == only }.compactMap { group in
-            let rows = filter.sorted(
-                group.indexes.filter { filter.matches(items[$0].name.string ?? "", items[$0].path.string ?? "") },
-                name: { items[$0].name.string ?? "" }, size: { items[$0].bytes.double ?? 0 })
-            return rows.isEmpty ? nil : (group.name, rows)
-        }
-    }
-
     private var list: some View {
-        let shown = shown
+        let shown = model.shown
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(shown, id: \.name) { group in
@@ -280,12 +290,12 @@ struct PicksList: View {
                     }
                 }
                 if shown.isEmpty {
-                    if filter.query.isEmpty {
+                    if model.filter.query.isEmpty {
                         EmptyState(symbol: "checkmark.circle", title: String(localized: "Nothing found."),
                                    message: String(localized: "There is nothing here to remove."))
                     } else {
                         EmptyState(symbol: "magnifyingglass", title: String(localized: "No matches"),
-                                   message: String(localized: "Nothing found matches “\(filter.query)”."))
+                                   message: String(localized: "Nothing found matches “\(model.filter.query)”."))
                     }
                 }
             }
@@ -325,7 +335,7 @@ struct PicksList: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .checkRow(on, partial: partial) { if model.phase == .review { model.toggle(i) } }
+            .checkRow(on, partial: partial, enabled: model.phase == .review) { if model.phase == .review { model.toggle(i) } }
             .peekable(path)
             .contextMenu { FileMenu(path: path) }
             if open && model.phase == .review {
@@ -398,7 +408,7 @@ struct PicksPage: View {
     let request: [String: Any]
     let kind: PicksKind
     let model: PicksModel
-    @State private var confirming = false
+    @State private var pending: PicksApproval?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -420,21 +430,19 @@ struct PicksPage: View {
             bar
         }
         .padding(.horizontal, Layout.side)
-        .confirmationDialog(confirmText, isPresented: $confirming) {
-            Button(actionTitle, role: .destructive) { model.act() }
-        } message: {
-            if allCopies > 0 {
-                Text("Every copy of \(allCopies) files is ticked: no copy would be left outside the Trash.")
-            } else if kind == .delete {
-                Text("Deleted folders skip the Trash.")
-            }
+        .sheet(item: $pending) { approved in
+            RemovalReviewSheet(title: confirmText(approved), detail: detail(approved), targets: approved.targets,
+                               actionTitle: actionTitle, current: model.approval() == approved,
+                               cancel: { pending = nil }, confirm: { pending = nil; model.act(approved) })
         }
     }
 
-    /// Duplicates: sets (groups) whose every copy is ticked.
-    private var allCopies: Int {
-        guard tool.id == "duplicates" else { return 0 }
-        return model.groups.filter { $0.indexes.allSatisfy(model.selected.contains) }.count
+    private func detail(_ approved: PicksApproval) -> String? {
+        if tool.id == "duplicates", approved.allCopies > 0 {
+            return String(localized: "Groups with all copies selected: \(approved.allCopies). These groups are skipped to keep at least one copy.")
+        }
+        if kind == .delete { return String(localized: "Deleted folders skip the Trash.") }
+        return nil
     }
 
     private var actionTitle: String {
@@ -445,11 +453,16 @@ struct PicksPage: View {
         }
     }
 
-    private var confirmText: String {
-        switch kind {
-        case .trash: String(localized: "Move \(model.selected.count) items (\(bytes(model.selectedBytes))) to the Trash? This does not free space yet.")
-        case .delete: String(localized: "Permanently delete \(model.selected.count) build folders? Estimated space freed: \(bytes(model.selectedBytes)). They are rebuilt the next time you build.")
-        case .slim: String(localized: "Remove the Intel code from \(model.selected.count) apps (\(bytes(model.selectedBytes)))? Each app is checked first; the originals go to the Trash.")
+    private func confirmText(_ approved: PicksApproval) -> String {
+        let count = approved.targets.count
+        let size = bytes(approved.bytes)
+        if kind == .delete && !approved.parts.isEmpty {
+            return String(localized: "Permanently delete the selected files or folders? Estimated space freed: \(size).")
+        }
+        return switch kind {
+        case .trash: String(localized: "Move \(count) items (\(size)) to the Trash? This does not free space yet.")
+        case .delete: String(localized: "Permanently delete \(count) build folders? Estimated space freed: \(size). They are rebuilt the next time you build.")
+        case .slim: String(localized: "Remove the Intel code from \(count) apps (\(size))? Each app is checked first; the originals go to the Trash.")
         }
     }
 
@@ -478,9 +491,13 @@ struct PicksPage: View {
             case .idle, .done: BigButton(title: String(localized: "Scan"), returnKey: true) { model.find(request) }
             case .finding, .acting: BigButton(title: "", busy: true) {}
             case .review:
-                BigButton(title: actionTitle) { confirming = true }
-                    .disabled(model.selected.isEmpty)
-                    .opacity(model.selected.isEmpty ? 0.5 : 1)
+                if model.hiddenCount > 0 {
+                    BigButton(title: String(localized: "Show selected items")) { model.showSelected() }
+                } else {
+                    BigButton(title: actionTitle) {
+                        pending = model.beginReview()
+                    }.disabled(model.selected.isEmpty)
+                }
             }
         } trailing: {
             if model.phase == .finding {
@@ -502,6 +519,10 @@ final class AppsModel {
     private var indexByPath: [String: Int] = [:]
     private(set) var shown: [JSON] = []
     var chosen: Set<String> = []
+    var hiddenChosen: Int {
+        guard !chosen.isEmpty, !query.isEmpty else { return 0 }
+        return chosen.subtracting(shown.compactMap(\.path.string)).count
+    }
     var query = "" { didSet { if query != oldValue { updateShown() } } }
     let picks = PicksModel()
     @ObservationIgnored private var job: Task<Void, Never>?
@@ -532,6 +553,7 @@ final class AppsModel {
         switch event.event.string {
         case "apps":
             apps = event.apps.array
+            if picks.phase == .idle { chosen.formIntersection((apps ?? []).compactMap(\.path.string)) }
             sizes = Array(repeating: 0, count: apps?.count ?? 0)
             indexByPath = Dictionary((apps ?? []).enumerated().map { ($0.element.path.string ?? "", $0.offset) }, uniquingKeysWith: { a, _ in a })
         case "sizes":
@@ -558,12 +580,14 @@ final class AppsModel {
     }
 
     func review() {
+        guard hiddenChosen == 0 else { return }
         picks.find(["op": "uninstall_plan", "paths": Array(chosen)])
     }
 
     /// Apps dropped on the page: the engine refuses any it does not list as installed.
     func uninstall(_ paths: [String]) {
         picks.reset()
+        query = ""
         chosen = Set(paths)
         review()
     }
@@ -577,7 +601,7 @@ final class AppsModel {
 
 struct UninstallerPage: View {
     @Bindable var model: AppsModel
-    @State private var confirming = false
+    @State private var pending: PicksApproval?
 
     private var picks: PicksModel { model.picks }
 
@@ -589,7 +613,11 @@ struct UninstallerPage: View {
             }
 
             switch picks.phase {
-            case .idle: appList
+            case .idle:
+                HiddenSelectionNotice(selected: model.chosen.count, hidden: model.hiddenChosen) {
+                    model.chosen.formIntersection(model.shown.compactMap(\.path.string))
+                }
+                appList
             case .finding: LoadingState(text: String(localized: "Looking for what these apps left behind…"))
             case .acting: RemovalProgress(progress: picks.progress, retained: true); Spacer()
             case .review: PicksList(model: picks)
@@ -607,11 +635,11 @@ struct UninstallerPage: View {
             model.uninstall(apps)
             return true
         }
-        .confirmationDialog(
-            String(localized: "Move \(picks.selected.count) items (\(bytes(picks.selectedBytes))) to the Trash? This does not free space yet."),
-            isPresented: $confirming
-        ) {
-            Button(String(localized: "Move to Trash"), role: .destructive) { picks.act() }
+        .sheet(item: $pending) { approved in
+            RemovalReviewSheet(title: String(localized: "Move \(approved.targets.count) items (\(bytes(approved.bytes))) to the Trash? This does not free space yet."),
+                               targets: approved.targets, actionTitle: String(localized: "Move to Trash"),
+                               current: picks.approval() == approved, cancel: { pending = nil },
+                               confirm: { pending = nil; picks.act(approved) })
         }
     }
 
@@ -704,12 +732,20 @@ struct UninstallerPage: View {
         } center: {
             switch picks.phase {
             case .idle:
-                if !model.chosen.isEmpty { BigButton(title: String(localized: "Review"), returnKey: true) { model.review() } }
+                if model.hiddenChosen > 0 {
+                    BigButton(title: String(localized: "Show selected items")) { model.query = "" }
+                } else if !model.chosen.isEmpty {
+                    BigButton(title: String(localized: "Review"), returnKey: true) { model.review() }
+                }
             case .finding, .acting: BigButton(title: "", busy: true) {}
             case .review:
-                BigButton(title: String(localized: "Move to Trash")) { confirming = true }
-                    .disabled(picks.selected.isEmpty)
-                    .opacity(picks.selected.isEmpty ? 0.5 : 1)
+                if picks.hiddenCount > 0 {
+                    BigButton(title: String(localized: "Show selected items")) { picks.showSelected() }
+                } else {
+                    BigButton(title: String(localized: "Move to Trash")) {
+                        pending = picks.beginReview()
+                    }.disabled(picks.selected.isEmpty)
+                }
             case .done: EmptyView()
             }
         } trailing: {

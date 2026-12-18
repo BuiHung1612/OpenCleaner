@@ -192,72 +192,133 @@ struct PartRows: View {
     }
 }
 
-/// Context menu of a file row.
-struct FileMenu: View {
-    let path: String
+/// Every preview belongs to the list presenting it. Neither pointer movement nor
+/// a key sent to a different window can leave an implicit preview target behind.
+extension EnvironmentValues {
+    @Entry var filePreview: Binding<URL?>? = nil
+    @Entry fileprivate var rowPreviewURL: URL? = nil
+}
 
-    var body: some View {
-        Button(String(localized: "Show in Finder")) { reveal(path) }
-        Button(String(localized: "Quick Look")) { Peek.shared.show(path) }
+enum ReviewRowKey: Equatable {
+    case toggle, open, preview
+
+    static func resolve(_ key: KeyEquivalent, modifiers: EventModifiers, focused: Bool,
+                        editing: Bool, presentingPreview: Bool, canSelect: Bool,
+                        canOpen: Bool, canPreview: Bool) -> Self? {
+        guard focused, !editing, !presentingPreview else { return nil }
+        let modifiers = modifiers.subtracting(.capsLock)
+        if key == .space, modifiers.isEmpty, canSelect { return .toggle }
+        if key == .return, modifiers.isEmpty, canOpen { return .open }
+        if key.character.lowercased() == "y", modifiers == .command, canPreview { return .preview }
+        return nil
+    }
+
+    static func previewURL(_ path: String) -> URL? {
+        guard path.hasPrefix("/"), path != "/", !path.contains("\0") else { return nil }
+        // Do not stat every row on the UI thread just to construct a URL.
+        return URL(filePath: path, directoryHint: .inferFromPath)
     }
 }
 
-/// Quick Look for list rows: Space previews the row last pointed at or clicked, like Finder,
-/// and Space again closes it.
-@MainActor
-final class Peek: ObservableObject {
-    static let shared = Peek()
-    @Published var url: URL?
-    /// not published: hover would redraw every list
-    var current: String?
-    private var monitor: Any?
+/// One focus stop for the row itself. Buttons inside it keep their own focus and
+/// action. Space only changes a checkmark; a key repeat never changes it again.
+struct ReviewRowFocus: ViewModifier {
+    let toggle: (() -> Void)?
+    var open: (() -> Void)? = nil
+    var click: (() -> Void)?
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.filePreview) private var preview
+    @Environment(\.rowPreviewURL) private var url
+    @FocusState private var focused: Bool
 
-    func show(_ path: String) { url = URL(fileURLWithPath: path) }
-
-    /// A key monitor, not SwiftUI focus: the rows are plain views that never take focus.
-    func listen() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let space = event.keyCode == 49 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
-            return space && MainActor.assumeIsolated({ Peek.shared.space() }) ? nil : event
-        }
+    func body(content: Content) -> some View {
+        let canPreview = preview != nil && url != nil
+        clickTarget(content)
+            .focusable(enabled && (toggle != nil || open != nil || canPreview))
+            .focused($focused)
+            .focusEffectDisabled()
+            .overlay {
+                if focused {
+                    RoundedRectangle(cornerRadius: 8).strokeBorder(.white, lineWidth: 2)
+                        .shadow(color: .black, radius: 1).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .onKeyPress(keys: [.space, .return, "y", "Y"], phases: .down) { key in
+                guard enabled, let command = ReviewRowKey.resolve(key.key, modifiers: key.modifiers,
+                    focused: focused, editing: NSApp?.keyWindow?.firstResponder is NSText,
+                    presentingPreview: preview?.wrappedValue != nil, canSelect: toggle != nil,
+                    canOpen: open != nil, canPreview: canPreview) else { return .ignored }
+                switch command {
+                case .toggle: toggle?()
+                case .open: open?()
+                case .preview: preview?.wrappedValue = url
+                }
+                return .handled
+            }
     }
 
-    /// True when Space was used here.
-    private func space() -> Bool {
-        // a space typed into a search field stays a space
-        guard !(NSApp.keyWindow?.firstResponder is NSText) else { return false }
-        if url != nil {
-            url = nil
-        } else if let current {
-            show(current)
+    @ViewBuilder private func clickTarget(_ content: Content) -> some View {
+        if let click {
+            content.contentShape(Rectangle()).onTapGesture { focused = true; click() }
         } else {
-            return false
+            content
         }
-        return true
+    }
+}
+
+/// Context menu of a real file row. Show the focused-row shortcut without
+/// registering it as a window-wide key equivalent.
+struct FileMenu: View {
+    let path: String
+    @Environment(\.filePreview) private var preview
+
+    var body: some View {
+        if let url = ReviewRowKey.previewURL(path) {
+            Button(String(localized: "Show in Finder")) { reveal(path) }
+            if let preview {
+                Button(String(localized: "Quick Look (⌘Y)")) { preview.wrappedValue = url }
+            }
+        }
     }
 }
 
 private struct QuickLookList: ViewModifier {
-    @ObservedObject private var peek = Peek.shared
+    @State private var url: URL?
 
     func body(content: Content) -> some View {
         content
-            .quickLookPreview($peek.url)
-            .onAppear { peek.listen() }
-            // another page's rows must not answer Space here
-            .onDisappear { peek.current = nil }
+            .environment(\.filePreview, $url)
+            .quickLookPreview($url)
+            .onDisappear { url = nil }
+    }
+}
+
+private struct RowPreviewAction: ViewModifier {
+    @Environment(\.filePreview) private var preview
+    @Environment(\.rowPreviewURL) private var url
+
+    func body(content: Content) -> some View {
+        content.accessibilityActions {
+            if let preview, let url {
+                Button(String(localized: "Quick Look")) { preview.wrappedValue = url }
+            }
+        }
     }
 }
 
 extension View {
-    /// The list whose rows can be previewed (see `peekable`).
     func quickLookList() -> some View { modifier(QuickLookList()) }
 
-    /// A row Space previews once the pointer is on it or it was clicked.
+    /// Preview eligibility is local to this row's keyboard/VoiceOver controls.
+    /// Hover remains available to charts and tooltips, but never assigns focus.
     func peekable(_ path: String) -> some View {
-        onHover { if $0, !path.isEmpty { Peek.shared.current = path } }
-            .simultaneousGesture(TapGesture().onEnded { if !path.isEmpty { Peek.shared.current = path } })
+        environment(\.rowPreviewURL, ReviewRowKey.previewURL(path))
+    }
+
+    func rowPreviewAction() -> some View { modifier(RowPreviewAction()) }
+
+    @ViewBuilder func rowDefaultAction(_ action: (() -> Void)?) -> some View {
+        if let action { accessibilityAction(.default, action) } else { self }
     }
 }
 

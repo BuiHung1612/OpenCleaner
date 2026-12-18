@@ -68,6 +68,7 @@ struct OpenCleanerApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button(String(localized: "Check for Updates…")) { Task { await Updater.check(manual: true) } }
+                    .disabled(Updater.checks.inFlight)
             }
             // Settings is a page of the main window, not a window of its own
             CommandGroup(replacing: .appSettings) {
@@ -94,10 +95,14 @@ struct MenuBarIcon: View {
 }
 
 struct QuickMenu: View {
+    @ObservedObject private var automation = Automation.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button(String(localized: "Clean System Junk…")) { Task { await Automation.shared.cleanNow() } }
+        Button(automation.busy ? String(localized: "System Junk is busy…") : String(localized: "Clean System Junk…")) {
+            Task { await automation.cleanNow() }
+        }
+        .disabled(automation.busy)
         Button(String(localized: "Open OpenCleaner")) {
             openWindow(id: "main")
             NSApp.activate()
@@ -421,7 +426,8 @@ struct GlassSwitch: ToggleStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        HStack {
+        let flip: (() -> Void)? = isEnabled ? { configuration.isOn.toggle() } : nil
+        return HStack {
             configuration.label
             Spacer(minLength: 12)
             Capsule()
@@ -435,10 +441,12 @@ struct GlassSwitch: ToggleStyle {
                 .opacity(isEnabled ? 1 : 0.4)
                 .animation(reduceMotion ? nil : .spring(duration: 0.25), value: configuration.isOn)
         }
-        // the label toggles too, like a native switch; a disabled one ignores clicks
-        .contentShape(Rectangle())
-        .onTapGesture { if isEnabled { configuration.isOn.toggle() } }
-        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
+        // Keep the glass artwork without losing a real tab stop / Space action or
+        // treating Return as permission to change a setting.
+        .modifier(ReviewRowFocus(toggle: flip, click: flip))
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
     }
 }
 
@@ -456,16 +464,19 @@ extension View {
         modifier(GlassPanel(radius: radius))
     }
 
-    /// A row ticked by clicking anywhere on it: one VoiceOver element, announced as a button
-    /// that is selected, partly selected (some of what it holds) or not.
-    func checkRow(_ on: Bool, partial: Bool = false, toggle: @escaping () -> Void) -> some View {
-        contentShape(Rectangle())
-            .onTapGesture(perform: toggle)
+    /// Select with a click, a focused Space, or VoiceOver. A review-ineligible
+    /// row stays readable and keeps any independent actions (e.g. Quit).
+    func checkRow(_ on: Bool, partial: Bool = false, enabled: Bool = true,
+                  toggle: @escaping () -> Void) -> some View {
+        let select: (() -> Void)? = enabled ? toggle : nil
+        return modifier(ReviewRowFocus(toggle: select, click: select))
             .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
-            .accessibilityValue(partial ? String(localized: "Partly selected")
+            .accessibilityAddTraits(enabled ? (on ? [.isButton, .isSelected] : .isButton) : [])
+            .accessibilityValue(!enabled ? String(localized: "Selection unavailable")
+                                : partial ? String(localized: "Partly selected")
                                 : on ? String(localized: "Selected") : String(localized: "Not selected"))
-            .accessibilityAction(.default, toggle)
+            .rowDefaultAction(select)
+            .rowPreviewAction()
     }
 }
 

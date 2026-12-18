@@ -14,19 +14,54 @@ struct TrashReceipt: Hashable {
         }
     }
 
+    struct Report {
+        let remaining: [TrashReceipt]
+        let restored: Int
+        let errors: [String]
+        var failure: String? { errors.first }
+        var detailedErrors: [String] {
+            guard remaining.count == errors.count else { return errors }
+            return zip(remaining, errors).map {
+                "\(($0.from as NSString).abbreviatingWithTildeInPath): \($1)"
+            }
+        }
+    }
+
     /// A successful reply contains exactly one result for each submitted receipt.
-    static func summarize(_ reply: JSON, for items: [Self]) -> (remaining: [Self], restored: Int, failure: String?) {
+    static func summarize(_ reply: JSON, for items: [Self]) -> Report {
         let results = reply.results.strings
         guard reply.ok.bool, results.count == items.count else {
-            return (items, 0, reply.error.string ?? String(localized: "The engine did not answer."))
+            return Report(remaining: items, restored: 0,
+                          errors: [reply.error.string ?? String(localized: "The engine did not answer.")])
         }
         var remaining: [Self] = []
-        var failure: String?
+        var errors: [String] = []
         for (item, result) in zip(items, results) where result != "ok" {
             remaining.append(item)
-            if failure == nil { failure = result }
+            errors.append(result)
         }
-        return (remaining, items.count - remaining.count, failure)
+        return Report(remaining: remaining, restored: items.count - remaining.count, errors: errors)
+    }
+}
+
+struct RestoreFeedback: View {
+    let restored: Int
+    let errors: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if restored > 0 {
+                Text("Items restored: \(restored)").foregroundStyle(.dim)
+            }
+            if !errors.isEmpty {
+                DisclosureGroup(String(localized: "Restoration problems (\(errors.count))")) {
+                    ForEach(Array(errors.enumerated()), id: \.offset) { _, error in
+                        Text(verbatim: error).foregroundStyle(Color.warn).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -36,7 +71,7 @@ struct TrashUndo: View {
     @State private var remaining: [TrashReceipt]
     @State private var isRestoring = false
     @State private var restored = 0
-    @State private var failure: String?
+    @State private var failures: [String] = []
     var onRestore: () -> Void = {}
 
     init(_ items: [TrashReceipt], onRestore: @escaping () -> Void = {}) {
@@ -54,12 +89,8 @@ struct TrashUndo: View {
                 }
                 Button(String(localized: "Open Trash"), action: openTrash).buttonStyle(.pill)
             }
-            if restored > 0 {
-                Text("Items restored: \(restored)").foregroundStyle(.dim)
-            }
-            if let failure {
-                Text(verbatim: failure).foregroundStyle(Color.warn).textSelection(.enabled)
-            }
+            if isRestoring { Text("Restoring…").foregroundStyle(.dim) }
+            RestoreFeedback(restored: restored, errors: failures)
         }
         .font(.app(13))
     }
@@ -74,7 +105,7 @@ struct TrashUndo: View {
         let outcome = TrashReceipt.summarize(reply, for: items)
         remaining = outcome.remaining
         restored += outcome.restored
-        failure = outcome.failure
+        failures = outcome.detailedErrors
         if outcome.restored > 0 { onRestore() }
     }
 }

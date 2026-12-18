@@ -12,6 +12,7 @@ enum Updater {
     static let asset = "OpenCleaner.dmg"
     static let releasesPage = URL(string: "https://github.com/\(repo)/releases/latest")!
     static let autoKey = "checkUpdates"
+    @MainActor static let checks = UpdateCheckState()
 
     static var current: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
@@ -35,7 +36,7 @@ enum Updater {
         }
     }
 
-    struct Release {
+    struct Release: Equatable {
         let version: String
         let download: URL?
     }
@@ -45,17 +46,28 @@ enum Updater {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("OpenCleaner", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
-        // 404: nothing published yet
-        if (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
+        return try latestResponse(statusCode: (response as? HTTPURLResponse)?.statusCode, data: data)
+    }
+
+    /// Only a 404 at the public latest-release endpoint means no public release was found.
+    static func latestResponse(statusCode: Int?, data: Data) throws -> Release? {
+        guard let statusCode else { throw Failure(String(localized: "Unexpected reply from GitHub.")) }
+        if statusCode == 404 { return nil }
+        guard statusCode == 200 else { throw Failure(String(localized: "GitHub returned HTTP \(statusCode). Please try again later.")) }
         guard let release = release(from: JSON(data: data)) else { throw Failure(String(localized: "Unexpected reply from GitHub.")) }
         return release
     }
 
     /// The version and macOS disk image of a `releases/latest` reply.
     static func release(from json: JSON) -> Release? {
-        guard let tag = json.tag_name.string else { return nil }
+        guard let tag = json.tag_name.raw as? String else { return nil }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        guard !version.isEmpty,
+              version.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ part in
+                  !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber } && Int(part) != nil
+              }) else { return nil }
         let url = json.assets.array.first { $0.name.string == asset }?.browser_download_url.string.flatMap(URL.init(string:))
-        return Release(version: String(tag.drop { $0 == "v" }), download: url)
+        return Release(version: version, download: url)
     }
 
     /// "1.0.10" is newer than "1.0.9".
@@ -68,13 +80,19 @@ enum Updater {
         return false
     }
 
-    @MainActor static func check(manual: Bool) async {
+    @MainActor static func check(manual: Bool, showResultInSettings: Bool = false) async {
+        guard checks.begin() else { return }
+        defer { checks.end() }
         do {
-            guard let release = try await latest(), isNewer(release.version, than: current) else {
-                if manual { alert(String(localized: "You're up to date"), String(localized: "OpenCleaner \(current) is the newest version.")) }
+            let release = try await latest()
+            checks.status = .result(release, installed: current)
+            guard case .available = checks.status, let release else {
+                if manual && !showResultInSettings, let message = checks.status.message {
+                    alert(String(localized: "Software update"), message)
+                }
                 return
             }
-            let download = signer(of: Bundle.main.bundleURL)?.adHoc == false ? release.download : nil
+            let download = installed && signer(of: Bundle.main.bundleURL)?.adHoc == false ? release.download : nil
             let ask = NSAlert()
             ask.messageText = String(localized: "OpenCleaner \(release.version) is available")
             if download != nil {
@@ -96,12 +114,16 @@ enum Updater {
             try await install(from: url, progress: progress)
             NSApp.terminate(nil)
         } catch is CancellationError {
-            // the user pressed Cancel: nothing was changed
+            // Cancelling the download leaves the verified release available.
         } catch let e as URLError where e.code == .cancelled {
-        } catch {
-            guard manual || error is InstallFailure else { return } // automatic check: stay quiet when offline
+        } catch let error as InstallFailure {
             alert(String(localized: "Couldn't update"), error.localizedDescription)
-            if error is InstallFailure { NSWorkspace.shared.open(releasesPage) }
+            NSWorkspace.shared.open(releasesPage)
+        } catch {
+            checks.status = .unavailable(error.localizedDescription)
+            if manual && !showResultInSettings {
+                alert(String(localized: "Couldn't check for updates"), error.localizedDescription)
+            }
         }
     }
 
@@ -239,6 +261,45 @@ enum Updater {
     }
 }
 
+
+/// The menu, Settings and scheduled checks share the same guard. Clear it even on errors or Cancel.
+@MainActor @Observable
+final class UpdateCheckState {
+    enum Status: Equatable {
+        case idle, checking, noPublishedRelease, current, available(String), unavailable(String)
+
+        static func result(_ release: Updater.Release?, installed: String) -> Self {
+            guard let release else { return .noPublishedRelease }
+            return Updater.isNewer(release.version, than: installed) ? .available(release.version) : .current
+        }
+
+        var message: String? {
+            switch self {
+            case .idle: nil
+            case .checking: String(localized: "Checking for updates…")
+            case .noPublishedRelease: String(localized: "No public OpenCleaner release was found.")
+            case .current: String(localized: "No newer release is available.")
+            case .available(let version): String(localized: "OpenCleaner \(version) is available")
+            case .unavailable(let reason): String(localized: "Couldn't check for updates: \(reason)")
+            }
+        }
+    }
+
+    private(set) var inFlight = false
+    var status: Status = .idle
+
+    func begin() -> Bool {
+        guard !inFlight else { return false }
+        inFlight = true
+        status = .checking
+        return true
+    }
+
+    func end() {
+        if status == .checking { status = .idle }
+        inFlight = false
+    }
+}
 
 /// Hands over the download task as soon as URLSession creates it (for its byte counters).
 final class DownloadTracker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

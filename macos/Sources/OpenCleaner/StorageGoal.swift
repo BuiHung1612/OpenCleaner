@@ -106,9 +106,7 @@ struct StorageGoalCard: View {
                 .foregroundStyle(.dim)
             HStack(spacing: 8) {
                 Text("Target")
-                TextField("GB", text: $model.targetText)
-                    .frame(width: 62).multilineTextAlignment(.trailing)
-                    .accessibilityLabel(String(localized: "Storage goal in gigabytes"))
+                StorageTargetField(text: $model.targetText)
                 Text(verbatim: "GB")
                 Spacer()
                 if model.scanning {
@@ -165,5 +163,52 @@ struct StorageGoalCard: View {
             .frame(minWidth: 600, minHeight: 490)
             .interactiveDismissDisabled(route.model.phase == .cleaning)
         }
+    }
+}
+
+
+/// Native field interaction on an explicit, opaque foreground/background pair, independent
+/// of the light controls and white foreground inherited from the Dashboard.
+struct StorageTargetField: View {
+    @Binding var text: String
+    @FocusState private var focused: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    enum Palette {
+        static let fill = "#F8FAFC"
+        static let text = "#0F172A"
+        static let hint = "#475569"
+        static let accent = "#1D4ED8"
+        static let border = "#64748B"
+        static let focus = "#93C5FD"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        TextField("GB", text: $text, prompt: Text(verbatim: "GB").foregroundStyle(Color(hex: Palette.hint)))
+            .textFieldStyle(.plain)
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .foregroundStyle(Color(hex: Palette.text))
+            .tint(Color(hex: Palette.accent))
+            .environment(\.colorScheme, .light)
+            .focused($focused)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .frame(width: 72 * max(1, TextScale.shared.value))
+            .background(Color(hex: Palette.fill), in: shape)
+            .overlay {
+                shape.strokeBorder(Color(hex: focused ? Palette.accent : (contrast == .increased ? Palette.text : Palette.border)),
+                                   lineWidth: focused || contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                if focused {
+                    shape.inset(by: -3)
+                        .stroke(Color(hex: Palette.focus), lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityLabel(String(localized: "Storage goal in gigabytes"))
     }
 }

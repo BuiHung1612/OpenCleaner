@@ -111,7 +111,7 @@ struct HistoryChart: View {
 
 extension DashboardPage {
     struct Health: Equatable {
-        enum Level: Int { case good, attention, critical }
+        enum Level: Int { case loading, unavailable, incomplete, stale, good, attention, critical }
         var level: Level
         var reason: String
         /// where the reason is explained; nil when all is well
@@ -124,11 +124,35 @@ extension DashboardPage {
     }
 
     static func swapFraction(_ m: JSON) -> Double? {
-        guard let total = m.swap_total.double, total > 0, let used = m.swap_used.double else { return nil }
+        guard let total = m.swap_total.double, total.isFinite, total > 0, let used = m.swap_used.double,
+              used.isFinite, (0...total).contains(used) else { return nil }
         return used / total
     }
 
-    /// One word from memory pressure, swap, free disk and heat; the worst problem is the reason.
+    /// Longer than any automatic refresh interval. Older values are still visible with their timestamp.
+    static let healthFreshFor: TimeInterval = 60
+
+    static func displayHealth(status: JSON, thermal: ProcessInfo.ThermalState, updatedAt: Date?,
+                              loading: Bool, failed: Bool, now: Date) -> Health {
+        if updatedAt == nil {
+            if failed && !loading {
+                return .init(level: .unavailable, reason: String(localized: "Refresh to try reading system status again."))
+            }
+            return .init(level: .loading, reason: String(localized: "Waiting for the first system reading."))
+        }
+        if loading {
+            return .init(level: .stale, reason: String(localized: "Refreshing. The figures shown are from the previous reading."))
+        }
+        if failed {
+            return .init(level: .stale, reason: String(localized: "The last refresh failed. The figures shown are from the previous reading."))
+        }
+        if let updatedAt, now.timeIntervalSince(updatedAt) >= healthFreshFor {
+            return .init(level: .stale, reason: String(localized: "Refresh for current figures."))
+        }
+        return health(status: status, thermal: thermal)
+    }
+
+    /// One word from memory pressure, swap, free disk and heat; the worst known problem is the reason.
     static func health(status s: JSON, thermal: ProcessInfo.ThermalState) -> Health {
         var found: [Health] = []
         func add(_ level: Health.Level, _ reason: String, _ target: Kind) { found.append(.init(level: level, reason: reason, target: target)) }
@@ -142,7 +166,10 @@ extension DashboardPage {
             else if swap > 0.8 { add(.attention, String(localized: "Swap is more than 80% used"), .memory) }
         }
         let disk = rootDisk(s)
-        if let total = disk.total.double, let used = disk.used.double, total > 0 {
+        let diskKnown = disk.total.double.map { total in
+            total.isFinite && total > 0 && (disk.used.double.map { $0.isFinite && (0...total).contains($0) } ?? false)
+        } ?? false
+        if diskKnown, let total = disk.total.double, let used = disk.used.double {
             let free = (total - used) / total
             if free < 0.05 { add(.critical, String(localized: "The disk is almost full"), .disk) }
             else if free < 0.1 { add(.attention, String(localized: "Less than 10% of the disk is free"), .disk) }
@@ -154,16 +181,28 @@ extension DashboardPage {
         }
         // the worst first; stable among equals, so memory comes before disk before heat
         if let worst = found.max(by: { $0.level.rawValue < $1.level.rawValue }) { return worst }
+        // Zero swap is a valid reading on an idle Mac; missing counters or pressure are not.
+        let swapKnown = s.memory.swap_total.double.map { total in
+            total.isFinite && total >= 0 && (s.memory.swap_used.double.map { $0.isFinite && (0...total).contains($0) } ?? false)
+        } ?? false
+        guard s.memory.pressure.string == "normal", swapKnown, diskKnown, thermal == .nominal || thermal == .fair else {
+            return .init(level: .incomplete, reason: String(localized: "Some health readings are unavailable."))
+        }
         return .init(level: .good, reason: String(localized: "Memory, disk and temperature look fine"))
     }
 
     func healthLine(_ h: Health) -> some View {
         let color = switch h.level {
+        case .loading, .unavailable, .incomplete, .stale: Color.secondary
         case .good: Color(hex: "#66BB6A")
         case .attention: Color.warn
         case .critical: Color(hex: "#EF5350")
         }
         let word = switch h.level {
+        case .loading: String(localized: "Reading system status")
+        case .unavailable: String(localized: "Status unavailable")
+        case .incomplete: String(localized: "Partial reading")
+        case .stale: String(localized: "Previous reading")
         case .good: String(localized: "Good")
         case .attention: String(localized: "Needs attention")
         case .critical: String(localized: "Critical")
@@ -312,7 +351,8 @@ extension DashboardPage {
             .init(name: String(localized: "GPU"), values: stream.history[.gpu], color: Color(hex: "#4FC3F7")),
         ].filter { !$0.values.isEmpty }, max: 100, format: { percent($0) })
         appsPanel(String(localized: "Top apps by CPU"),
-                  s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array)
+                  s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array,
+                  metric: .cpu, grouped: !s.top_apps_cpu.array.isEmpty)
     }
 
     // MARK: memory
@@ -340,7 +380,8 @@ extension DashboardPage {
         HistoryChart(title: String(localized: "Swap used"), lines: [.init(name: String(localized: "Swap"), values: stream.history[.swap], color: Color(hex: "#FF8A65"))],
                      format: { memBytes($0) })
         appsPanel(String(localized: "Top apps by memory"),
-                  s.top_apps.array.isEmpty ? s.top_memory.array : s.top_apps.array.sorted { ($0.memory_bytes.double ?? 0) > ($1.memory_bytes.double ?? 0) })
+                  s.top_apps.array.isEmpty ? s.top_memory.array : s.top_apps.array.sorted { ($0.memory_bytes.double ?? 0) > ($1.memory_bytes.double ?? 0) },
+                  metric: .memory, grouped: !s.top_apps.array.isEmpty)
     }
 
     /// app / wired / compressed / cached / free as one stacked bar with its legend.
@@ -460,7 +501,7 @@ extension DashboardPage {
         }
     }
 
-    @ViewBuilder func appsPanel(_ title: String, _ apps: [JSON], limit: Int = 8) -> some View {
+    @ViewBuilder func appsPanel(_ title: String, _ apps: [JSON], metric: ProcessReviewTarget.Metric, grouped: Bool, limit: Int = 8) -> some View {
         if !apps.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: title).font(.app(15, weight: .semibold))
@@ -470,6 +511,11 @@ extension DashboardPage {
                         Text(verbatim: (p.name.string ?? "?") + (n > 1 ? " ×\(n)" : "")).lineLimit(1)
                         Spacer()
                         Text(verbatim: "\(percent(p.cpu.double)) CPU · \(memBytes(p.memory_bytes.double))").monospacedDigit().foregroundStyle(.dim)
+                        if let target = ProcessReviewTarget(row: p, metric: metric, grouped: grouped) {
+                            Button("Review") { processReview = target }
+                                .buttonStyle(.pill)
+                                .accessibilityLabel(Text("Review \(target.name) in Process Doctor"))
+                        }
                     }
                     .font(.app(13))
                 }

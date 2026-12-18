@@ -30,6 +30,11 @@ impl R {
     pub fn inset(&self, dx: f32, dy: f32) -> R {
         R::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
     }
+    pub fn clipped(self, other: R) -> Option<R> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let (w, h) = (self.right().min(other.right()) - x, self.bottom().min(other.bottom()) - y);
+        (w > 0. && h > 0.).then_some(R::new(x, y, w, h))
+    }
     pub fn right(&self) -> f32 {
         self.x + self.w
     }
@@ -52,6 +57,31 @@ pub fn hex(s: &str) -> u32 {
 
 pub const WHITE: u32 = 0xFFFFFF;
 
+use crate::contrast::{Contrast, from_colorref};
+thread_local! {
+    static CONTRAST: std::cell::Cell<Option<Contrast>> = const { std::cell::Cell::new(None) };
+}
+pub fn contrast() -> Option<Contrast> { CONTRAST.with(std::cell::Cell::get) }
+
+/// Read the user's actual custom system colors; refresh on color, theme and settings events.
+pub fn read_contrast() {
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    let cb = size_of::<HIGHCONTRASTW>() as u32;
+    let mut hc = HIGHCONTRASTW { cbSize: cb, dwFlags: 0, lpszDefaultScheme: null_mut() };
+    let read = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, cb, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) };
+    if read == 0 { return; }
+    let color = |index| from_colorref(unsafe { GetSysColor(index) });
+    CONTRAST.set((hc.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| Contrast {
+        window: color(COLOR_WINDOW), text: color(COLOR_WINDOWTEXT), selection: color(COLOR_HIGHLIGHT),
+        selection_text: color(COLOR_HIGHLIGHTTEXT), disabled: color(COLOR_GRAYTEXT),
+    }));
+}
+
+pub fn choice_fill(selected: bool, normal: u32) -> u32 { contrast().map_or(normal, |t| argb(t.surface(selected), 255)) }
+pub fn choice_ink(selected: bool) -> u32 { contrast().map_or_else(fg, |t| t.ink(selected)) }
+pub fn disabled_ink() -> u32 { contrast().map_or_else(dim, |t| t.disabled) }
+
 /// The system's app theme (Settings > Personalization > Colors). The dark look is the
 /// original one: white text on deep gradients; the light one pales the gradients and
 /// turns the text dark.
@@ -70,7 +100,7 @@ pub fn set_light(on: bool) {
 static MOTION: AtomicBool = AtomicBool::new(true);
 
 pub fn motion() -> bool {
-    MOTION.load(Ordering::Relaxed)
+    contrast().is_none() && MOTION.load(Ordering::Relaxed)
 }
 
 pub fn read_motion() {
@@ -97,25 +127,30 @@ pub fn spring(t: f32, response: f32, damping: f32) -> f32 {
 
 /// Text, icons and the tints of hovered or picked rows.
 pub fn fg() -> u32 {
+    if let Some(t) = contrast() { return t.text; }
     if light() { 0x1B2333 } else { WHITE }
 }
 
 /// Secondary text: white at about 78% on the dark gradients.
 pub fn dim() -> u32 {
+    if let Some(t) = contrast() { return t.text; }
     if light() { 0x4A5468 } else { 0xD4DAE6 }
 }
 
 pub fn amber() -> u32 {
+    if let Some(t) = contrast() { return t.text; }
     if light() { 0xA35A00 } else { 0xFFD54F }
 }
 
 pub fn mint() -> u32 {
+    if let Some(t) = contrast() { return t.text; }
     if light() { 0x0A7F58 } else { 0x7CF2C8 }
 }
 
 /// A page color as the background of the current theme (paled about halfway towards white
 /// when light: still clearly the page's color, and dark text stays readable on it).
 pub fn backdrop(rgb: u32) -> u32 {
+    if let Some(t) = contrast() { return t.window; }
     if !light() {
         return rgb;
     }
@@ -232,6 +267,10 @@ impl Canvas {
 
     /// Diagonal two-color gradient, top-left to bottom-right.
     pub fn gradient(&self, r: R, from: u32, to: u32) {
+        if let Some(t) = contrast() {
+            unsafe { GdipGraphicsClear(self.g, argb(t.window, 255)); }
+            return;
+        }
         let s = self.s;
         let a = PointF { X: r.x * s, Y: r.y * s };
         let b = PointF { X: r.right() * s, Y: r.bottom() * s };
@@ -270,6 +309,10 @@ impl Canvas {
     }
 
     pub fn rounded(&self, r: R, radius: f32, fill: Option<u32>, stroke: Option<u32>) {
+        let (fill, stroke) = match contrast() {
+            Some(t) => (fill.map(|c| argb(t.fill(c), 255)), stroke.map(|c| if c >> 24 == 255 { c } else { argb(t.text, 255) })),
+            None => (fill, stroke),
+        };
         let s = self.s;
         unsafe {
             let path = self.round_path(r, radius);
@@ -291,6 +334,10 @@ impl Canvas {
     /// The one glass surface for every panel: a soft shadow under it, a tint brighter at the
     /// top, and a rim that catches light along the top edge and fades towards the bottom.
     pub fn glass(&self, r: R, radius: f32) {
+        if let Some(t) = contrast() {
+            self.rounded(r, radius, Some(argb(t.window, 255)), Some(argb(t.text, 255)));
+            return;
+        }
         let s = self.s;
         let (shadow, top, bottom, rim_top, rim_bottom) = if light() {
             (argb(0x1B2333, 9), argb(WHITE, 140), argb(WHITE, 90), argb(WHITE, 255), argb(0, 22))
@@ -318,6 +365,10 @@ impl Canvas {
 
     /// A rounded bar filled left to right from `from` to `to` (the dashboard's meters).
     pub fn bar(&self, r: R, from: u32, to: u32) {
+        if r.w > 0.5 && let Some(t) = contrast() {
+            self.rounded(r, r.h / 2., Some(argb(t.text, 255)), None);
+            return;
+        }
         if r.w <= 0.5 {
             return;
         }
@@ -337,6 +388,10 @@ impl Canvas {
     /// A lit sphere: `color` at `center` alpha towards the top left, `edge` alpha at the rim
     /// (Space Lens bubbles, like the Mac's radial gradients).
     pub fn ball(&self, cx: f32, cy: f32, radius: f32, color: u32, center: u8, edge: u8) {
+        if let Some(t) = contrast() {
+            self.circle(cx, cy, radius, Some(argb(t.window, 255)), None);
+            return;
+        }
         let s = self.s;
         let (x, y, d) = ((cx - radius) * s, (cy - radius) * s, 2.0 * radius * s);
         unsafe {
@@ -359,6 +414,7 @@ impl Canvas {
 
     /// A soft light: `color` at `alpha` in the middle, fading to nothing at `radius`.
     pub fn glow(&self, cx: f32, cy: f32, radius: f32, color: u32, alpha: u8) {
+        if contrast().is_some() { return; }
         let s = self.s;
         let (x, y, d) = ((cx - radius) * s, (cy - radius) * s, 2.0 * radius * s);
         unsafe {
@@ -378,6 +434,10 @@ impl Canvas {
     }
 
     pub fn circle(&self, cx: f32, cy: f32, radius: f32, fill: Option<u32>, stroke: Option<(u32, f32)>) {
+        let (fill, stroke) = match contrast() {
+            Some(t) => (fill.map(|c| argb(t.fill(c), 255)), stroke.map(|(c,w)| (if c >> 24 == 255 { c } else { argb(t.text, 255) }, w))),
+            None => (fill, stroke),
+        };
         let s = self.s;
         let (x, y, d) = ((cx - radius) * s, (cy - radius) * s, 2.0 * radius * s);
         unsafe {
@@ -433,6 +493,15 @@ impl Canvas {
     /// A Segoe Fluent Icons / MDL2 glyph, centered in `r`.
     pub fn icon(&mut self, r: R, glyph: char, size: f32, color: u32) {
         self.push_text(r, &glyph.to_string(), size, false, color, Align::Center, false, true);
+    }
+
+    /// Readable on-screen copy; icon-font codepoints are decorative, not labels.
+    pub fn spoken_text(&self, view: R) -> impl Iterator<Item = (R, &str)> {
+        self.texts.iter().filter(|t| !t.icon && !t.text.trim().is_empty()).filter_map(move |t| {
+            let r = t.r.clipped(view)?;
+            let r = match t.clip { Some(clip) => r.clipped(clip)?, None => r };
+            Some((r, t.text.as_str()))
+        })
     }
 
     /// Draws the collected text and releases GDI+.

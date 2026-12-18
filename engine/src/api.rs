@@ -130,7 +130,12 @@ enum Request {
     },
     /// Process Doctor: stuck, heavy and left-behind processes of the user (`findings`),
     /// the apps holding the most memory (`groups`) and the machine's memory state.
-    Hogs,
+    /// With `app`, inspect only that Dashboard group; with `app` and `pid`, the named
+    /// raw process row. Includes neutral rows and pre-truncation `scope` totals.
+    Hogs {
+        app: Option<String>,
+        pid: Option<i32>,
+    },
     /// Quits a process listed by `hogs` (`pid` with its `started`); `force` kills it at once.
     /// Replies `outcome`: `exited`, or `still_running` after a polite request.
     QuitProcess {
@@ -361,8 +366,17 @@ pub fn call(request: &str) -> Value {
                 .collect();
             json!({"ok": true, "results": results})
         }
-        Request::Hogs => {
-            let mut v = serde_json::to_value(hogs::read()).unwrap_or(Value::Null);
+        Request::Hogs { app, pid } => {
+            let scope = match (app.as_deref(), pid) {
+                (None, None) => None,
+                (Some(app), pid) if !app.trim().is_empty() => Some(hogs::Scope { app, pid }),
+                _ => return json!({"ok": false, "error": "Choose a named app or process."}),
+            };
+            let report = match hogs::read_scoped(scope) {
+                Ok(report) => report,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            let mut v = serde_json::to_value(report).unwrap_or(Value::Null);
             v["ok"] = json!(true);
             v
         }
@@ -509,7 +523,7 @@ fn run_request(req: Request, ctx: &Context, cancel: &AtomicBool, emit: &mut dyn 
         | Request::RunUninstaller { .. }
         | Request::Optimize { .. }
         | Request::TouchidScript { .. }
-        | Request::Hogs
+        | Request::Hogs { .. }
         | Request::QuitProcess { .. }
         | Request::StartupItems
         | Request::DisableStartup { .. }

@@ -2,6 +2,14 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.31
+
+- On macOS, review a busy app from the Dashboard's CPU or Memory page. Process Doctor shows the matching app and its processes, distinguishes recent CPU activity from memory use, and explains why it recommends waiting or reviewing an app. Quitting remains an explicit choice, with protected processes excluded and process identity rechecked before acting.
+- On macOS, the storage goal field and focused controls are easier to read. Dashboard cards adapt to the window width, and both the Dashboard and menu bar distinguish current readings from loading, stale or unavailable data.
+- System Junk and file review make the current filter and selected items outside it explicit before cleanup. The app shows what is included before you confirm. Improved keyboard and VoiceOver interaction for checkboxes, folder rows and previews.
+- Clearer macOS permission guidance, update-check outcomes and History restore results.
+- On Windows, OpenCleaner follows system Contrast Themes and exposes names, roles, focus and selection for the painted controls through UI Automation. Native CI now checks keyboard navigation and exercises the UI Automation provider.
+
 ## 0.3.30
 
 - macOS Space Lens now separates items ready for Trash from blocked items before you confirm. It shows the reason for each blocked item, offers the relevant macOS permission settings when identifiable, and rechecks the file identity before moving it. Full Disk Access is no longer presented as a fix for every failure.

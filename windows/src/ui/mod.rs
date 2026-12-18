@@ -3,6 +3,7 @@
 //! is painted (double-buffered) and clicks are matched against the areas the last paint
 //! registered. Long engine work runs on threads (`jobs`) and comes back as messages.
 
+mod accessibility;
 mod auto;
 mod gfx;
 mod jobs;
@@ -83,6 +84,7 @@ pub fn set_reg_string(key: &str, name: &str, value: &str) {
 
 /// Reads the system's app theme (missing before Windows 10 1809: dark, the original look).
 fn read_theme() {
+    gfx::read_contrast();
     gfx::read_motion();
     gfx::set_light(reg_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") == Some(1));
 }
@@ -140,6 +142,7 @@ pub fn run() {
         SetWindowPos(hwnd, null_mut(), x, y, w as i32, h as i32, SWP_NOZORDER);
         crate::i18n::set_choice(reg_dword(SETTINGS_KEY, crate::i18n::LANG_VALUE).unwrap_or(0));
         STATE.with(|cell| *cell.borrow_mut() = Some(State::new(hwnd)));
+        accessibility::install(hwnd);
         style_frame(hwnd, pages::Module::Dashboard.palette().0);
         ShowWindow(hwnd, SW_SHOW);
         with(|st| st.on_show_module());
@@ -168,6 +171,12 @@ pub fn style_frame(hwnd: HWND, caption: u32) {
     set(DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!gfx::light()));
     set(DWMWA_WINDOW_CORNER_PREFERENCE, 2);
     let bgr = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF);
+    if gfx::contrast().is_some() {
+        // DWMWA_COLOR_DEFAULT: let DWM pick its native active/inactive caption pair.
+        set(DWMWA_CAPTION_COLOR, u32::MAX);
+        set(DWMWA_TEXT_COLOR, u32::MAX);
+        return;
+    }
     set(DWMWA_CAPTION_COLOR, bgr(gfx::backdrop(caption)));
     set(DWMWA_TEXT_COLOR, bgr(gfx::fg()));
 }
@@ -299,6 +308,7 @@ fn paint(hwnd: HWND) {
         let (w, h) = (rc.right.max(1), rc.bottom.max(1));
         let d = ps.rcPaint;
         let s = scale(hwnd);
+        let mut access_update = None;
         BUFFERS.with(|cell| {
             let Ok(mut b) = cell.try_borrow_mut() else { return };
             let b = b.get_or_insert_with(|| Buffers {
@@ -339,7 +349,7 @@ fn paint(hwnd: HWND) {
             // a new page: keep the old one's last frame to fade out (`back` still holds it)
             let page = with(|st| st.module());
             if page != b.page {
-                if b.page.is_some() && gfx::motion() {
+                if b.page.is_some() && gfx::motion() && !accessibility::active() {
                     BitBlt(b.prev, 0, 0, w, h, b.back, 0, 0, SRCCOPY);
                     b.fade = Some(std::time::Instant::now());
                     b.fresh = false;
@@ -347,6 +357,7 @@ fn paint(hwnd: HWND) {
                 }
                 b.page = page;
             }
+            if accessibility::active() { b.fade = None; }
             let t = b.fade.map_or(1.0, |start| start.elapsed().as_secs_f32() / FADE_SECS);
             if t >= 1.0 {
                 b.fade = None;
@@ -362,6 +373,7 @@ fn paint(hwnd: HWND) {
                 let drawn = with(|st| {
                     let mut c = Canvas::new(b.back, s, Some(d));
                     st.draw(&mut c, lw, lh);
+                    access_update = st.accessibility_update(&c, lw, lh);
                     (c, std::mem::take(&mut st.fonts))
                 });
                 if let Some((c, mut fonts)) = drawn {
@@ -380,6 +392,7 @@ fn paint(hwnd: HWND) {
             }
         });
         EndPaint(hwnd, &ps);
+        if let Some(update) = access_update { accessibility::publish(update); }
     }
 }
 
@@ -471,7 +484,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             invalidate(hwnd);
             0
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            BUFFERS.with(|b| {
+                if let Ok(mut buf) = b.try_borrow_mut() && let Some(buf) = buf.as_mut() { buf.key = None; buf.fade = None; }
+            });
             // the app theme may have changed (lParam "ImmersiveColorSet"); reading it is cheap
             read_theme();
             if let Some(caption) = with(|st| st.caption()) {
@@ -522,6 +538,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 with(|st| st.on_activate());
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        accessibility::WM_ACCESS => {
+            accessibility::dispatch(hwnd);
+            0
         }
         jobs::WM_ENGINE => {
             let posted = unsafe { Box::from_raw(lparam as *mut jobs::Posted) };

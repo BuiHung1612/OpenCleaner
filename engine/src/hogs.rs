@@ -115,6 +115,43 @@ pub struct Group {
     pub memory_bytes: u64,
 }
 
+/// A Dashboard drill-down is a read-only selector, never authority to quit a PID.
+/// Group names use the outermost app bundle (or process name outside a bundle).
+/// A raw Dashboard process row uses the *process* name and PID together.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope<'a> {
+    pub app: &'a str,
+    pub pid: Option<i32>,
+}
+
+impl Scope<'_> {
+    fn matches(&self, process_id: i32, name: &str, app: Option<&str>) -> bool {
+        let name = match self.pid {
+            Some(pid) if pid != process_id => return false,
+            Some(_) => name,
+            None => app.unwrap_or(name),
+        };
+        // The Windows Dashboard includes ".exe"; Doctor's process name omits it.
+        #[cfg(windows)]
+        let wanted = self.app.strip_suffix(".exe").unwrap_or(self.app);
+        #[cfg(not(windows))]
+        let wanted = self.app;
+        name == wanted
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ScopeTotals {
+    pub count: usize,
+    /// Percent of one core, summed (may exceed 100%); unknown when a live member lacks both samples.
+    pub cpu: Option<f64>,
+    /// Sum of current resident memory, not an estimate of recoverable bytes.
+    pub memory_bytes: u64,
+    /// The machine-wide macOS pressure reading, not inferred from this process's RSS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub machine: Machine,
@@ -122,6 +159,9 @@ pub struct Report {
     pub groups: Vec<Group>,
     /// What quitting every finding would free, roughly
     pub reclaimable: u64,
+    /// All eligible live matches, including matches beyond the detail row limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeTotals>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -204,6 +244,17 @@ pub fn analyze(
     machine: &Machine,
     me: i32,
 ) -> Report {
+    analyze_scoped(procs, cpu, now, machine, me, None)
+}
+
+pub fn analyze_scoped(
+    procs: &[Proc],
+    cpu: &HashMap<i32, f64>,
+    now: u64,
+    machine: &Machine,
+    me: i32,
+    scope: Option<Scope<'_>>,
+) -> Report {
     let by_pid: HashMap<i32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     // this process and every parent above it (the shell and terminal running it)
     let mut safe: HashSet<i32> = HashSet::from([me]);
@@ -223,17 +274,39 @@ pub fn analyze(
 
     let mut findings = Vec::new();
     let mut groups: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut totals = scope.map(|_| ScopeTotals {
+        cpu: Some(0.0),
+        ..Default::default()
+    });
     for p in procs {
         if !p.mine || p.pid <= 1 || safe.contains(&p.pid) || is_protected(&p.name) {
             continue;
         }
+        if let Some(scope) = scope
+            && (p.state == State::Zombie
+                || p.started == 0
+                || !scope.matches(p.pid, &p.name, p.app.as_deref())
+                || p.app.as_deref().is_some_and(is_protected))
+        {
+            continue;
+        }
         let app = p.app.clone().unwrap_or_else(|| p.name.clone());
-        let g = groups.entry(app.clone()).or_default();
-        g.0 += 1;
-        g.1 += p.rss;
+        let observed_cpu = cpu
+            .get(&p.pid)
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let busy = observed_cpu.unwrap_or(0.0);
+        if let Some(totals) = &mut totals {
+            totals.count += 1;
+            totals.cpu = totals.cpu.zip(observed_cpu).map(|(sum, value)| sum + value);
+            totals.memory_bytes = totals.memory_bytes.saturating_add(p.rss);
+        } else {
+            let g = groups.entry(app.clone()).or_default();
+            g.0 += 1;
+            g.1 += p.rss;
+        }
 
         let age = now.saturating_sub(p.started);
-        let busy = cpu.get(&p.pid).copied().unwrap_or(0.0);
         let lifetime = if age > 0 {
             p.cpu_ns as f64 / 1e9 / age as f64 * 100.0
         } else {
@@ -256,7 +329,9 @@ pub fn analyze(
         if p.rss >= heavy_min {
             reasons.push(Reason::HeavyMemory);
         }
-        if let Some(daemon) = dev.filter(|_| busy < IDLE_CPU) {
+        if let Some(daemon) =
+            dev.filter(|_| busy < IDLE_CPU && (scope.is_none() || observed_cpu.is_some()))
+        {
             if orphan && !daemon && age >= LEFT_BEHIND {
                 reasons.push(Reason::LeftBehind);
                 verdict = Verdict::Quit;
@@ -264,7 +339,8 @@ pub fn analyze(
                 reasons.push(Reason::IdleDevTool);
             }
         }
-        if reasons.is_empty() {
+        // Explicit inspection includes healthy processes without labeling them as problems.
+        if scope.is_none() && reasons.is_empty() {
             continue;
         }
         findings.push(Finding {
@@ -272,7 +348,13 @@ pub fn analyze(
             started: p.started,
             name: p.name.clone(),
             app,
-            command: p.command.clone(),
+            // A Dashboard drill-down doesn't need to expose command-line arguments,
+            // which can contain access tokens or private filenames.
+            command: if scope.is_some() {
+                p.name.clone()
+            } else {
+                p.command.clone()
+            },
             memory_bytes: p.rss,
             cpu: busy,
             age_secs: age,
@@ -287,7 +369,13 @@ pub fn analyze(
             .then(b.memory_bytes.cmp(&a.memory_bytes))
     });
     findings.truncate(40);
-    let reclaimable = findings.iter().map(|f| f.memory_bytes).sum();
+    // Only the original, diagnostic report estimates reclaimable memory. A normal
+    // process included by the user's drill-down is not reclaimable by implication.
+    let reclaimable = if scope.is_none() {
+        findings.iter().map(|f| f.memory_bytes).sum()
+    } else {
+        0
+    };
 
     let mut groups: Vec<Group> = groups
         .into_iter()
@@ -306,6 +394,7 @@ pub fn analyze(
         findings,
         groups,
         reclaimable,
+        scope: totals,
     }
 }
 
@@ -317,33 +406,49 @@ fn now_secs() -> u64 {
 
 /// A reading of this machine, now.
 pub fn read() -> Report {
-    let first = platform::snapshot(false);
+    read_scoped(None).unwrap_or_default()
+}
+
+pub fn read_scoped(scope: Option<Scope<'_>>) -> Result<Report, &'static str> {
+    let first = platform::snapshot(false, None);
     let t0 = std::time::Instant::now();
     std::thread::sleep(Duration::from_millis(400));
-    let second = platform::snapshot(true);
+    let second = platform::snapshot(true, scope);
     let elapsed = t0.elapsed().as_nanos().max(1) as f64;
-    let before: HashMap<i32, u64> = first.iter().map(|p| (p.pid, p.cpu_ns)).collect();
+    // Never turn a failed machine reading into "zero CPU/RAM after quitting".
+    if scope.is_some() && (first.is_empty() || second.is_empty()) {
+        return Err("Could not read running processes.");
+    }
+    let before: HashMap<(i32, u64), u64> = first
+        .iter()
+        .map(|p| ((p.pid, p.started), p.cpu_ns))
+        .collect();
     let cpu = second
         .iter()
         .filter_map(|p| {
-            let b = before.get(&p.pid)?;
+            let b = before.get(&(p.pid, p.started))?;
             Some((p.pid, p.cpu_ns.saturating_sub(*b) as f64 / elapsed * 100.0))
         })
         .collect();
-    analyze(
+    let mut report = analyze_scoped(
         &second,
         &cpu,
         now_secs(),
         &platform::machine(),
         std::process::id() as i32,
-    )
+        scope,
+    );
+    if let Some(totals) = &mut report.scope {
+        totals.pressure = crate::status::memory_pressure();
+    }
+    Ok(report)
 }
 
 /// Asks the process to quit (`force`: kills it at once), after checking it is the user's own
 /// process that was listed: same start time (a reused pid is refused), not a protected or
 /// parent process. Then waits up to 3 s for it to go.
 pub fn quit(pid: i32, started: u64, force: bool) -> Result<Outcome, String> {
-    let procs = platform::snapshot(false);
+    let procs = platform::snapshot(false, None);
     let p = procs
         .iter()
         .find(|p| p.pid == pid)
@@ -351,13 +456,20 @@ pub fn quit(pid: i32, started: u64, force: bool) -> Result<Outcome, String> {
     if p.started != started {
         return Err("That is a different process now.".into());
     }
-    if !p.mine || pid <= 1 || is_protected(&p.name) || is_ancestor(&procs, pid) {
+    if !p.mine
+        || pid <= 1
+        || started == 0
+        || p.state == State::Zombie
+        || is_protected(&p.name)
+        || p.app.as_deref().is_some_and(is_protected)
+        || is_ancestor(&procs, pid)
+    {
         return Err("OpenCleaner does not quit that process.".into());
     }
     platform::signal(pid, force)?;
     for _ in 0..12 {
         std::thread::sleep(Duration::from_millis(250));
-        let gone = platform::snapshot(false)
+        let gone = platform::snapshot(false, None)
             .iter()
             .all(|q| q.pid != pid || q.started != started || q.state == State::Zombie);
         if gone {
@@ -369,7 +481,7 @@ pub fn quit(pid: i32, started: u64, force: bool) -> Result<Outcome, String> {
 
 /// When `pid` started (Unix seconds), if it runs: what `quit` is given with the pid.
 pub fn start_of(pid: i32) -> Option<u64> {
-    platform::snapshot(false)
+    platform::snapshot(false, None)
         .into_iter()
         .find(|p| p.pid == pid)
         .map(|p| p.started)
@@ -399,7 +511,7 @@ mod platform {
     use super::{Machine, Proc, State};
     use std::os::raw::c_int;
 
-    pub fn snapshot(full: bool) -> Vec<Proc> {
+    pub fn snapshot(full: bool, scope: Option<super::Scope<'_>>) -> Vec<Proc> {
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
         unsafe { libc::mach_timebase_info(&mut tb) };
         let (numer, denom) = (tb.numer.max(1) as u128, tb.denom.max(1) as u128);
@@ -460,7 +572,11 @@ mod platform {
             let exe = if mine { pid_path(pid) } else { None };
             let app = exe.as_deref().and_then(app_of);
             let name = crate::status::process_name(name, || exe.clone());
-            let command = if mine && full && !zombie {
+            let command = if mine
+                && full
+                && !zombie
+                && scope.is_none_or(|s| s.matches(pid, &name, app.as_deref()))
+            {
                 args(pid).unwrap_or_default()
             } else {
                 String::new()
@@ -601,7 +717,10 @@ mod platform {
 mod platform {
     use super::{Machine, Proc, State};
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -611,16 +730,49 @@ mod platform {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
     fn ft(f: FILETIME) -> u64 {
         (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
     }
 
-    /// "Mine" = we may terminate it, which for a normal user means their own processes.
-    pub fn snapshot(_full: bool) -> Vec<Proc> {
+    /// Can-open-for-terminate does *not* imply ownership (notably for an elevated app).
+    /// Keep the aligned TOKEN_USER buffer alive while comparing the SIDs it points into.
+    struct Owner(Vec<usize>);
+    impl Owner {
+        fn read(process: HANDLE) -> Option<Self> {
+            let mut token = std::ptr::null_mut();
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+                return None;
+            }
+            let mut size = 0;
+            unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) };
+            let mut buf = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+            let ok = size as usize >= std::mem::size_of::<TOKEN_USER>()
+                && unsafe {
+                    GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut size)
+                } != 0;
+            unsafe { CloseHandle(token) };
+            ok.then_some(Self(buf))
+        }
+
+        fn sid(&self) -> PSID {
+            // The successful GetTokenInformation wrote TOKEN_USER at the aligned base.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+
+        fn matches(&self, process: HANDLE) -> bool {
+            Self::read(process)
+                .is_some_and(|other| unsafe { EqualSid(self.sid(), other.sid()) } != 0)
+        }
+    }
+    pub fn snapshot(_full: bool, _scope: Option<super::Scope<'_>>) -> Vec<Proc> {
         let mut out = Vec::new();
+        let Some(owner) = Owner::read(unsafe { GetCurrentProcess() }) else {
+            return out;
+        };
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
             return out;
@@ -650,6 +802,7 @@ mod platform {
                     FILETIME,
                     FILETIME,
                 ) = unsafe { std::mem::zeroed() };
+                let mine = owner.matches(handle);
                 let timed = unsafe {
                     GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user)
                 } != 0;
@@ -666,7 +819,7 @@ mod platform {
                         name: exe.strip_suffix(".exe").unwrap_or(&exe).to_string(),
                         command: exe,
                         app: None,
-                        mine: true,
+                        mine,
                         state: State::Running,
                         started,
                         rss: if sized { mem.WorkingSetSize as u64 } else { 0 },
@@ -721,7 +874,7 @@ mod platform {
 mod platform {
     use super::{Machine, Proc};
 
-    pub fn snapshot(_full: bool) -> Vec<Proc> {
+    pub fn snapshot(_full: bool, _scope: Option<super::Scope<'_>>) -> Vec<Proc> {
         Vec::new()
     }
     pub fn machine() -> Machine {

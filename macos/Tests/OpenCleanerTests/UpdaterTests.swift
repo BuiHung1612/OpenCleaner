@@ -50,3 +50,32 @@ import Testing
     let short = CrashReports.issueURL(version: "1.0", os: "26.1", report: report.split(separator: "\n").prefix(3).joined(separator: "\n"))
     #expect(short.absoluteString.contains("first%203%20lines"))
 }
+
+@Test func updateEndpointSeparatesNoReleaseFromErrorsAndCurrentFromAvailable() throws {
+    let reply = Data(#"{"tag_name":"v1.2.0","assets":[]}"#.utf8)
+    let none = try Updater.latestResponse(statusCode: 404, data: Data())
+    #expect(UpdateCheckState.Status.result(none, installed: "1.2.0") == .noPublishedRelease)
+    let published = try Updater.latestResponse(statusCode: 200, data: reply)
+    #expect(UpdateCheckState.Status.result(published, installed: "1.2.0") == .current)
+    #expect(UpdateCheckState.Status.result(published, installed: "1.3.0") == .current)
+    #expect(UpdateCheckState.Status.result(published, installed: "1.1.0") == .available("1.2.0"))
+    for code: Int? in [nil, 403, 429, 500] {
+        #expect(throws: Updater.Failure.self) { try Updater.latestResponse(statusCode: code, data: reply) }
+    }
+    for body in ["", "{}", #"{"tag_name":"not-a-version"}"#, #"{"tag_name":"v"}"#, #"{"tag_name":"1..2"}"#] {
+        #expect(throws: Updater.Failure.self) { try Updater.latestResponse(statusCode: 200, data: Data(body.utf8)) }
+    }
+}
+
+@MainActor @Test func updateChecksShareOneInFlightSlotAndCanBeRetried() {
+    let checks = UpdateCheckState()
+    #expect(checks.begin())
+    #expect(checks.status == .checking && checks.inFlight)
+    #expect(!checks.begin())
+    checks.status = .unavailable("fixture: offline")
+    checks.end()
+    #expect(!checks.inFlight && checks.status == .unavailable("fixture: offline"))
+    #expect(checks.begin())
+    checks.end() // cancellation before a result
+    #expect(checks.status == .idle && !checks.inFlight)
+}

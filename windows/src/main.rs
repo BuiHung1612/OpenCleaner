@@ -3,6 +3,10 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod access_model;
+#[cfg(any(windows, test))]
+mod contrast;
 mod github;
 mod i18n;
 #[cfg(any(windows, test))]

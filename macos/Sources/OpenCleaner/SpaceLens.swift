@@ -556,19 +556,21 @@ struct SpaceLensPage: View {
     }
 
     private var chooser: some View {
-        VStack(spacing: 32) {
-            Intro(module: .spaceLens, subtitle: String(localized: "See what takes up space on each drive as an interactive map, then send what you don't need to the Trash."))
-                .frame(maxHeight: 360)
-            GlassEffectContainer(spacing: 16) {
-                HStack(spacing: 16) {
-                    ForEach(model.volumes) { v in
-                        VolumeCard(volume: v) { model.scan(v) }
+        ScrollView {
+            VStack(spacing: 24) {
+                Intro(module: .spaceLens, subtitle: String(localized: "See what takes up space on each drive as an interactive map, then send what you don't need to the Trash."))
+                    .frame(maxHeight: 320)
+                GlassEffectContainer(spacing: 16) {
+                    AdaptiveCardGrid(minColumnWidth: 202 * max(1, TextScale.shared.value), preferredColumns: [4, 3, 2, 1]) {
+                        ForEach(model.volumes) { v in
+                            VolumeCard(volume: v) { model.scan(v) }
+                        }
                     }
                 }
             }
-            Spacer()
+            .padding(.vertical, 24)
         }
-        .padding(.top, 24)
+        .brightScroller()
     }
 
     private var results: some View {
@@ -640,17 +642,19 @@ struct SpaceLensPage: View {
             }
 
             if let current = model.current {
-                HStack(spacing: 24) {
-                    list.frame(width: 420)
-                    VStack(spacing: 10) {
-                        BubbleChart(items: model.bubbles, hover: hover) { e in
-                            if e.isDir { model.open(e.path) }
+                GeometryReader { g in
+                    let wide = g.size.width >= 740 * max(1, TextScale.shared.value)
+                    if wide {
+                        HStack(spacing: 24) {
+                            list.frame(width: min(420, g.size.width * 0.48))
+                            chart(current).frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        if current.scan_status.string == "partial" {
-                            Text("Some folders could not be read fully; sizes are at least this big.")
-                                .font(.app(12)).foregroundStyle(.dim)
-                                .multilineTextAlignment(.center)
+                    } else {
+                        VStack(spacing: 10) {
+                            // Prefer the file list on constrained windows; the chart remains
+                            // available without forcing a minimum horizontal width.
+                            chart(current).frame(height: min(170, g.size.height * 0.38))
+                            list.frame(maxHeight: .infinity)
                         }
                     }
                 }
@@ -667,6 +671,20 @@ struct SpaceLensPage: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: currentKey)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.current == nil)
+    }
+
+    private func chart(_ current: JSON) -> some View {
+        VStack(spacing: 8) {
+            BubbleChart(items: model.bubbles, hover: hover) { e in
+                if e.isDir { model.open(e.path) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if current.scan_status.string == "partial" {
+                Text("Some folders could not be read fully; sizes are at least this big.")
+                    .font(.app(12)).foregroundStyle(.dim)
+                    .multilineTextAlignment(.center)
+            }
+        }
     }
 
     private var currentKey: String { model.stack.last.map { $0 ?? "/" } ?? "" }
@@ -687,6 +705,8 @@ struct SpaceLensPage: View {
                         entry: e,
                         selected: model.selection[e.path] != nil && model.selection[e.path] == e.trashToken,
                         hover: hover,
+                        allowsNavigation: !model.removing && !model.checkingRemoval,
+                        allowsSelection: !model.isLoading && !model.removing && !model.checkingRemoval,
                         toggle: { model.toggle(e) },
                         open: { if e.isDir { model.open(e.path) } }
                     )
@@ -741,7 +761,7 @@ struct VolumeCard: View {
             Button(String(localized: "Scan"), action: scan).buttonStyle(.pill)
         }
         .padding(20)
-        .frame(width: 210)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .glassPanel(radius: 24)
     }
 }
@@ -769,62 +789,120 @@ struct UsageBar: View {
     }
 }
 
+/// Keep pointer, keyboard and VoiceOver eligibility in sync. A high-level
+/// summary is not a trash candidate; a denied measurement isn't proof an
+/// entire folder is blocked from removal. The engine's token decides selection.
+struct SpaceRowControls {
+    let summary: Bool
+    let canSelect: Bool
+    let canOpen: Bool
+    let previewURL: URL?
+    let detail: String?
+    let completeAndCleanable: Bool
+    let lowerBound: Bool
+
+    init(_ entry: SpaceEntry, allowsNavigation: Bool, allowsSelection: Bool) {
+        let file = entry.inert ? nil : ReviewRowKey.previewURL(entry.path)
+        summary = file == nil
+        canSelect = file != nil && entry.selectable && allowsSelection
+        canOpen = file != nil && entry.isDir && allowsNavigation
+        previewURL = allowsNavigation ? file : nil
+        lowerBound = entry.denied || entry.scanStatus == "partial" || entry.scanStatus == "scanning"
+        completeAndCleanable = entry.cleanable && !lowerBound
+        if entry.denied {
+            detail = String(localized: "Partly measured: some folders can't be read")
+        } else if entry.scanStatus == "partial" {
+            detail = String(localized: "Partly measured")
+        } else if entry.scanStatus == "scanning" {
+            detail = String(localized: "Measuring…")
+        } else if let note = entry.note {
+            detail = note
+        } else {
+            detail = completeAndCleanable ? String(localized: "Safe to clean") : nil
+        }
+    }
+
+    func spokenValue(selected: Bool) -> String {
+        let state: String
+        if summary { state = String(localized: "Summary only") }
+        else if !canSelect {
+            let unavailable = String(localized: "Selection unavailable")
+            state = selected ? String(localized: "Selected") + ". " + unavailable : unavailable
+        }
+        else { state = selected ? String(localized: "Selected") : String(localized: "Not selected") }
+        return [detail, state].compactMap { $0 }.joined(separator: ". ")
+    }
+}
+
 struct EntryRow: View {
     let entry: SpaceEntry
     let selected: Bool
     let hover: Hover
+    let allowsNavigation: Bool
+    let allowsSelection: Bool
     let toggle: () -> Void
     let open: () -> Void
+    @Environment(\.filePreview) private var preview
 
     var body: some View {
         let path = entry.path
-        let name = entry.name
+        let controls = SpaceRowControls(entry, allowsNavigation: allowsNavigation, allowsSelection: allowsSelection)
+        let openFolder: (() -> Void)? = controls.canOpen ? open : nil
+        let select: (() -> Void)? = controls.canSelect ? toggle : nil
+        let show: (() -> Void)? = controls.previewURL.flatMap { url in preview.map { panel in { panel.wrappedValue = url } } }
+        let primary = openFolder ?? select ?? show
+        let size = controls.lowerBound ? String(localized: "At least \(bytes(entry.size))") : bytes(entry.size)
         HStack(spacing: 12) {
-            // overview rows (Home, Applications…) are summaries: never offered for removal
-            Button(action: toggle) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.app(17)).frame(width: 28, height: 28).contentShape(Rectangle())
+            // The row owns the tab stop; the checkmark is still a separate click target.
+            if entry.selectable && !controls.summary {
+                Button(action: toggle) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.app(17)).frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).focusable(false).disabled(!controls.canSelect)
+            } else {
+                Color.clear.frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
-            .opacity(entry.selectable ? 1 : 0)
-            .disabled(!entry.selectable)
             if entry.rest || entry.symbol != nil {
                 Image(systemName: entry.symbol ?? "doc.on.doc").font(.app(20)).frame(width: 34, height: 34)
             } else {
                 Image(nsImage: fileIcon(path)).resizable().frame(width: 34, height: 34)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: name).font(.app(14, weight: .medium)).lineLimit(1)
-                if let note = entry.note {
-                    Text(verbatim: note).font(.app(12)).foregroundStyle(.dim).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                } else if entry.cleanable {
-                    Text("Safe to clean").font(.app(12)).foregroundStyle(Color.ok)
-                } else if entry.denied {
-                    Text("Partly measured: some folders can't be read").font(.app(12)).foregroundStyle(.dim)
-                } else if entry.scanStatus == "partial" {
-                    Text("Partly measured").font(.app(12)).foregroundStyle(.dim)
+                Text(verbatim: entry.name).font(.app(14, weight: .medium)).lineLimit(1)
+                if let detail = controls.detail {
+                    Text(verbatim: detail).font(.app(12)).foregroundStyle(controls.completeAndCleanable ? Color.ok : Color.dim)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer()
-            Text(verbatim: bytes(entry.size)).font(.app(14)).monospacedDigit()
-            Image(systemName: "chevron.right").foregroundStyle(.dim).opacity(entry.isDir ? 1 : 0)
+            Text(verbatim: size).font(.app(14)).monospacedDigit()
+            Image(systemName: "chevron.right").foregroundStyle(.dim).opacity(controls.canOpen ? 1 : 0)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(selected || hover.path == path ? 0.12 : 0)))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: open)
+        // Clicking a folder still opens it. A click on a file only focuses the
+        // row: unlike the explicit checkmark or Space it must not mark it for Trash.
+        .modifier(ReviewRowFocus(toggle: select, open: openFolder, click: openFolder ?? (primary == nil ? nil : {})))
         .onHover { inside in
             if inside { hover.path = path } else if hover.path == path { hover.path = nil }
         }
-        // one VoiceOver element per row: "<name>, <size>", opened with the default action
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "\(name), \(bytes(entry.size))"))
-        .accessibilityValue(entry.selectable ? (selected ? String(localized: "Selected") : String(localized: "Not selected")) : "")
-        .accessibilityAddTraits(entry.isDir ? .isButton : [])
-        .accessibilityAction(.default, open)
-        .accessibilityAction(named: String(localized: "Open"), open)
-        .accessibilityAction(named: selected ? String(localized: "Deselect") : String(localized: "Select"), toggle)
-        .peekable(entry.inert || path == "/" ? "" : path)
-        .contextMenu { if !entry.inert && path != "/" { FileMenu(path: path) } }
+        .accessibilityLabel(Text(verbatim: "\(entry.name), \(size)"))
+        .accessibilityValue(Text(verbatim: controls.spokenValue(selected: selected)))
+        .accessibilityAddTraits(primary == nil ? [] : .isButton)
+        .accessibilityHint(controls.canOpen ? String(localized: "Opens this folder.") : "")
+        .rowDefaultAction(primary)
+        .accessibilityActions {
+            if controls.canOpen, let select {
+                Button(selected ? String(localized: "Deselect") : String(localized: "Select"), action: select)
+            }
+            if (controls.canOpen || controls.canSelect), let show {
+                Button(String(localized: "Quick Look"), action: show)
+            }
+        }
+        .peekable(controls.previewURL == nil ? "" : path)
+        .contextMenu { if controls.previewURL != nil { FileMenu(path: path) } }
     }
 }
 
