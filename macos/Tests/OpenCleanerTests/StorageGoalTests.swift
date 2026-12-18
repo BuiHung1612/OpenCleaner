@@ -3,8 +3,10 @@ import Testing
 @testable import OpenCleaner
 
 private func event(_ rows: [(String, Int, String)], at: Date = Date(), changed: [String: Any] = [:]) -> JSON {
+    // The Rust wire format is whole UNIX seconds (dircache::now), not a fractional Date.
+    let measured = Int64(at.timeIntervalSince1970.rounded(.down))
     var e: [String: Any] = ["event": "goal_plan", "plan": 9, "bytes": rows.reduce(0) { $0 + $1.1 },
-        "items": rows.count, "measured_at": at.timeIntervalSince1970, "cached": false, "cancelled": false,
+        "items": rows.count, "measured_at": measured, "cached": false, "cancelled": false,
         "groups": [["id": "developer", "title": "Developer tools", "rules": rows.map { row -> [String: Any] in
             ["id": row.0, "title": row.0, "note": "Redownloaded", "status": "ready", "kept": 0,
              "default": false, "bytes": row.1, "items": 1, "paths": [[row.2, row.1] as [Any]]]
@@ -50,16 +52,22 @@ struct StorageGoalTests {
         #expect(goal.preview == nil && goal.review() == nil)
     }
 
-    @Test func rejectsUnfinishedStaleOrCachedPlans() {
-        let now = Date()
+    @Test func rejectsUnfinishedStaleOrCachedPlans() throws {
+        let tick = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = tick.addingTimeInterval(0.75)
         let row = [("dev.npm", 20, "/fixture/.npm/_cacache")]
         for patch in [["event": "progress"] as [String: Any], ["event": "plan"], ["cached": true],
                       ["cancelled": true], ["plan": 0], ["bytes": 21], ["groups": []]] {
-            #expect(StorageGoalPreview(event(row, changed: patch), target: 10, now: now.addingTimeInterval(1)) == nil)
+            #expect(StorageGoalPreview(event(row, at: now, changed: patch), target: 10, now: now) == nil)
         }
         #expect(StorageGoalPreview(event(row, at: now.addingTimeInterval(-301)), target: 10, now: now) == nil)
         #expect(StorageGoalPreview(event(row, at: now.addingTimeInterval(1)), target: 10, now: now) == nil)
-        #expect(StorageGoalPreview(event(row, at: now), target: 10, now: now)?.shortfall == 0)
+        let valid = event(row, at: now)
+        #expect(valid.measured_at.double == tick.timeIntervalSince1970)
+        let preview = try #require(StorageGoalPreview(valid, target: 10, now: now))
+        #expect(preview.shortfall == 0)
+        #expect(preview.fresh(at: tick.addingTimeInterval(299.999)))
+        #expect(!preview.fresh(at: tick.addingTimeInterval(300)))
     }
 
     @Test func memoCannotCrossContaminateTwoOpenReviews() throws {
