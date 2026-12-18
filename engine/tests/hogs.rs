@@ -213,6 +213,162 @@ fn quit_users_first_then_biggest() {
     assert_eq!(order, [201, 200]);
 }
 
+/// Pure scoped-dashboard cases: never send a signal or inspect host processes.
+mod dashboard {
+    use super::*;
+    use oc_engine::hogs::{Report, Scope, analyze_scoped};
+    use serde_json::json;
+
+    fn scoped(procs: &[Proc], cpu: &[(i32, f64)], app: &str, pid: Option<i32>) -> Report {
+        analyze_scoped(
+            procs,
+            &cpu.iter().copied().collect(),
+            NOW,
+            &machine(),
+            ME,
+            Some(Scope { app, pid }),
+        )
+    }
+
+    #[test]
+    fn group_includes_ordinary_helpers_without_recommending_quit_or_exposing_private_args() {
+        let mut a = proc(200, "Editor Helper");
+        a.app = Some("Editor".into());
+        a.command = "private-file-or-token".into();
+        let mut b = proc(201, "Editor GPU");
+        b.app = a.app.clone();
+        let other = proc(202, "Editor Beta");
+        let procs = [a, b, other];
+        let r = scoped(
+            &procs,
+            &[(200, 81.5), (201, 50.0), (202, 99.0)],
+            "Editor",
+            None,
+        );
+        let totals = r.scope.as_ref().unwrap();
+        assert_eq!(totals.count, 2);
+        assert_eq!(totals.cpu, Some(131.5)); // percent of one core, must not clamp
+        assert_eq!(totals.memory_bytes, 2 * (50 << 20));
+        assert_eq!(r.reclaimable, 0);
+        assert_eq!(r.findings.len(), 2);
+        assert!(r.findings.iter().all(|f| f.reasons.is_empty()
+            && f.verdict == Verdict::Review
+            && f.started == NOW - 60));
+        assert!(
+            !serde_json::to_string(&r)
+                .unwrap()
+                .contains("private-file-or-token")
+        );
+        assert!(r.groups.is_empty());
+        let old = run(&procs, &[]);
+        assert!(old.findings.is_empty());
+        assert!(serde_json::to_value(old).unwrap().get("scope").is_none());
+    }
+
+    #[test]
+    fn missing_second_sample_is_unknown_not_zero_or_an_imaginary_gain() {
+        let procs = [proc(200, "helper"), proc(201, "helper")];
+        let r = serde_json::to_value(scoped(&procs, &[(200, 3.0)], "helper", None)).unwrap();
+        assert!(r["scope"]["cpu"].is_null());
+        assert_eq!(r["scope"]["count"], 2);
+        assert!(r["scope"]["memory_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn pid_requires_the_current_process_name_and_never_falls_back_to_app_or_another_pid() {
+        let mut p = proc(200, "Editor Helper");
+        p.app = Some("Editor".into());
+        let sibling = Proc {
+            pid: 201,
+            ..p.clone()
+        };
+        let unrelated = proc(202, "Other");
+        let procs = [p, sibling, unrelated];
+        let eligible = scoped(&procs, &[], "Editor Helper", Some(200));
+        assert_eq!(eligible.findings.len(), 1);
+        assert_eq!(eligible.findings[0].pid, 200);
+        for (label, pid) in [
+            ("Editor", 200),
+            ("Editor Helper", 202),
+            ("Editor Helper", 999),
+            ("editor helper", 200),
+        ] {
+            let report = serde_json::to_value(scoped(&procs, &[], label, Some(pid))).unwrap();
+            assert_eq!(
+                report["scope"],
+                json!({"count":0,"cpu":0.0,"memory_bytes":0})
+            );
+            assert_eq!(report["findings"], json!([]));
+        }
+    }
+
+    #[test]
+    fn scope_cannot_expose_foreign_ancestor_protected_zombie_or_unknown_identity() {
+        let p = |pid| Proc {
+            app: Some("Editor".into()),
+            ..proc(pid, "worker")
+        };
+        let procs = [
+            p(1),
+            Proc { ppid: 210, ..p(ME) },
+            p(210),
+            Proc {
+                mine: false,
+                ..p(201)
+            },
+            Proc {
+                state: State::Zombie,
+                ..p(202)
+            },
+            Proc {
+                started: 0,
+                ..p(203)
+            },
+            Proc {
+                name: "WindowServer".into(),
+                ..p(204)
+            },
+            Proc {
+                app: Some("Finder".into()),
+                ..p(205)
+            },
+            p(299),
+        ];
+        let r = scoped(&procs, &[], "Editor", None);
+        assert_eq!(r.findings.iter().map(|f| f.pid).collect::<Vec<_>>(), [299]);
+        assert_eq!(r.scope.unwrap().count, 1);
+        assert!(scoped(&procs, &[], "worker", Some(205)).findings.is_empty());
+    }
+
+    #[test]
+    fn filters_before_sorting_and_totals_all_matching_rows_before_the_display_limit() {
+        let mut procs = Vec::new();
+        for i in 0..100 {
+            procs.push(Proc {
+                rss: 5 * GIB,
+                ..proc(300 + i, "Other")
+            });
+        }
+        for i in 0..55 {
+            procs.push(Proc {
+                rss: 10,
+                app: Some("Editor".into()),
+                ..proc(500 + i, "helper")
+            });
+        }
+        let r = scoped(
+            &procs,
+            &(500..555).map(|p| (p, 1.5)).collect::<Vec<_>>(),
+            "Editor",
+            None,
+        );
+        let t = r.scope.unwrap();
+        assert_eq!(r.findings.len(), 40);
+        assert!(r.findings.iter().all(|f| f.app == "Editor"));
+        assert_eq!((t.count, t.cpu, t.memory_bytes), (55, Some(82.5), 550));
+    }
+}
+
 #[cfg(unix)]
 mod real {
     use oc_engine::hogs::{self, Outcome};

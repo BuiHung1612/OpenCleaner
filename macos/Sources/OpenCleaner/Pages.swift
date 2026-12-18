@@ -14,11 +14,17 @@ struct DashboardPage: View {
     /// what History counts as freed this month (UTC month, as History does)
     @State private var freedThisMonth: Double?
     @State var detail: Kind?
+    @State var processReview: ProcessReviewTarget?
 
     enum Kind: String, Identifiable { case cpu, memory, disk, trash; var id: String { rawValue } }
 
     var body: some View {
-        if let kind = detail { detailPage(kind) } else { overview }
+        Group {
+            if let kind = detail { detailPage(kind) } else { overview }
+        }
+        .sheet(item: $processReview) { target in
+            ProcessReviewSheet(target: target) { stream.refreshMetrics() }
+        }
     }
 
     private var overview: some View {
@@ -51,14 +57,17 @@ struct DashboardPage: View {
                 .font(.app(13)).foregroundStyle(.dim)
                 .padding(.top, -10)
 
-                healthLine(Self.health(status: s, thermal: ProcessInfo.processInfo.thermalState))
+                // Only this label needs a clock: a one-shot reading should not look live hours later.
+                TimelineView(.periodic(from: stream.updatedAt ?? .now, by: Self.healthFreshFor)) { clock in
+                    healthLine(Self.displayHealth(status: s, thermal: ProcessInfo.processInfo.thermalState,
+                                                  updatedAt: stream.updatedAt, loading: stream.loading,
+                                                  failed: stream.error != nil, now: clock.date))
+                }
 
                 if let error = stream.error { ErrorBanner(message: error) { stream.refresh() } }
 
                 GlassEffectContainer(spacing: 16) {
-                    // exactly the four tiles, sharing the width and one height (adaptive columns left
-                    // an empty fifth slot; a lazy grid let each tile keep its own height)
-                    Grid(horizontalSpacing: 16, verticalSpacing: 16) { GridRow {
+                    AdaptiveCardGrid(minColumnWidth: 186 * max(1, TextScale.shared.value), preferredColumns: [4, 2, 1]) {
                         Tile(replay: stream.replay, title: String(localized: "CPU"), icon: "cpu", value: percent(s.cpu.usage.double), fraction: (s.cpu.usage.double ?? 0) / 100,
                              detail: Self.load(s.cpu)) { Sparkline(values: stream.history[.cpu], max: 100) }
                             .opens { detail = .cpu }
@@ -73,15 +82,12 @@ struct DashboardPage: View {
                         }
                             .opens { detail = .disk }
                         trashTile(s.trash_size.double).opens { detail = .trash }
-                    } }
+                    }
                 }
 
-                // one row: both cards take the height of the taller one
-                Grid(horizontalSpacing: 16, verticalSpacing: 16) {
-                    GridRow {
-                        detailPanel(String(localized: "CPU details"), Self.cpuRows(s.cpu))
-                        detailPanel(String(localized: "Memory details"), Self.memoryRows(s.memory))
-                    }
+                AdaptiveCardGrid(minColumnWidth: 310 * max(1, TextScale.shared.value), preferredColumns: [2, 1]) {
+                    detailPanel(String(localized: "CPU details"), Self.cpuRows(s.cpu))
+                    detailPanel(String(localized: "Memory details"), Self.memoryRows(s.memory))
                 }
 
                 StorageGoalCard()
@@ -93,7 +99,8 @@ struct DashboardPage: View {
                 // apps, not processes: Chrome's helpers add up, and a long helper name no longer
                 // cuts off (the system limits process names to 32 characters)
                 appsPanel(String(localized: "Top apps"),
-                          s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array, limit: 6)
+                          s.top_apps_cpu.array.isEmpty ? s.top_processes.array : s.top_apps_cpu.array,
+                          metric: .cpu, grouped: !s.top_apps_cpu.array.isEmpty, limit: 6)
             }
             .padding(.horizontal, Layout.side).padding(.bottom, 32)
         }
@@ -145,13 +152,19 @@ struct DashboardPage: View {
         let gb = 1e9
         var out: [Suggestion] = []
         let m = s.memory
-        if swapFraction(m).map({ $0 > 0.8 }) == true || m.pressure.string.map({ $0 != "normal" }) == true {
-            let app = (s.top_apps.array.max { ($0.memory_bytes.double ?? 0) < ($1.memory_bytes.double ?? 0) }
-                       ?? s.top_memory.array.first).flatMap { p in
-                p.name.string.map { ($0, p.memory_bytes.double ?? 0) }
+        let pressure = ["warning", "critical"].contains(m.pressure.string ?? "")
+        let swapIsHigh = swapFraction(m).map { $0 > 0.8 } == true
+        if pressure || swapIsHigh {
+            let largest = (s.top_apps.array.max { ($0.memory_bytes.double ?? 0) < ($1.memory_bytes.double ?? 0) }
+                           ?? s.top_memory.array.first)?.name.string
+            let text: String
+            if pressure, let largest {
+                text = String(localized: "Memory pressure is high. Review memory use, including \(largest).")
+            } else if pressure {
+                text = String(localized: "Memory pressure is high. Review apps using the most memory.")
+            } else {
+                text = String(localized: "Swap use is high. Review apps using the most memory.")
             }
-            let text = app.map { String(localized: "Memory is under pressure: \($0.0) uses \(memBytes($0.1)). Quit it or restart") }
-                ?? String(localized: "Memory is under pressure. Quit apps you are not using or restart")
             out.append(.init(symbol: "memorychip", text: text, module: .dashboard, detail: .memory))
         }
         if let disk = s.disks.array.first(where: { $0.mount.string == "/" }),
@@ -341,7 +354,13 @@ struct HistoryPage: View {
     @State private var months: [JSON] = []
     @State private var log: String?
     @State private var error: String?
-    @State private var putBackNote: String?
+    private struct HistoryRestore {
+        let remaining: [TrashReceipt]
+        let restored: Int
+        let errors: [String]
+    }
+    @State private var restoringSession: String?
+    @State private var restores: [String: HistoryRestore] = [:]
     /// Sessions (by ledger identity) whose skipped and failed items are shown.
     @State private var opened: Set<String> = []
 
@@ -400,12 +419,24 @@ struct HistoryPage: View {
                                 .help(String(localized: "Show what was skipped or not removed, and why"))
                                 .accessibilityLabel(String(localized: "Show what was skipped or not removed, and why"))
                             }
-                            // what this session moved to the Trash and is still there
-                            if !s.trashed.array.isEmpty {
-                                Button(String(localized: "Put Back")) { Task { await putBack(s.trashed.array) } }
-                                    .buttonStyle(.pill)
-                                    .help(String(localized: "Move \(s.trashed.array.count) items from the Trash back where they were"))
+                            // Retry only failed receipts from this exact session.
+                            let available = TrashReceipt.parse(s.trashed)
+                            let receipts = restores[key]?.remaining ?? available
+                            if restoringSession == key {
+                                ProgressView().controlSize(.small)
+                                    .accessibilityLabel(String(localized: "Restoring…"))
+                            } else if !receipts.isEmpty {
+                                Button(restores[key] == nil ? String(localized: "Put Back") : String(localized: "Retry failed items")) {
+                                    Task { await putBack(receipts, session: key) }
+                                }
+                                .buttonStyle(.pill)
+                                .disabled(restoringSession != nil)
+                                .help(String(localized: "Move \(receipts.count) items from the Trash back where they were"))
                             }
+                        }
+                        if let result = restores[key] {
+                            RestoreFeedback(restored: result.restored, errors: result.errors)
+                                .font(.app(12)).padding(.leading, 30)
                         }
                         if opened.contains(key) {
                             ForEach(Array(problems.enumerated()), id: \.offset) { _, p in
@@ -437,7 +468,6 @@ struct HistoryPage: View {
             }
             .brightScroller()
             .glassPanel()
-            if let putBackNote { Text(verbatim: putBackNote).font(.app(12)).foregroundStyle(Color.warn) }
             if let log {
                 HStack {
                     Text("Every deleted file is listed in \((log as NSString).abbreviatingWithTildeInPath)")
@@ -461,11 +491,18 @@ struct HistoryPage: View {
         }
     }
 
-    private func putBack(_ items: [JSON]) async {
-        let request = items.map { ["from": $0.from.string ?? "", "to": $0.to.string ?? ""] }
+    private func putBack(_ items: [TrashReceipt], session: String) async {
+        guard restoringSession == nil, !items.isEmpty else { return }
+        restoringSession = session
+        defer { restoringSession = nil }
+        let request = items.map { ["from": $0.from, "to": $0.to] }
         let reply = await Engine.ask(["op": "put_back", "items": request])
-        let failed = reply.ok.bool ? reply.results.strings.filter { $0 != "ok" } : [reply.error.string ?? "?"]
-        putBackNote = failed.isEmpty ? nil : String(localized: "\(failed.count) items were not put back: \(failed[0])")
+        let report = TrashReceipt.summarize(reply, for: items)
+        restores[session] = HistoryRestore(
+            remaining: report.remaining,
+            restored: (restores[session]?.restored ?? 0) + report.restored,
+            errors: report.detailedErrors
+        )
         await load()
     }
 
@@ -568,12 +605,13 @@ struct SettingsPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             PageHeader(art: "settings", symbol: Module.settings.icon, title: String(localized: "Settings"))
-            HStack(spacing: 8) {
+            AdaptiveCardGrid(minColumnWidth: 138 * max(1, TextScale.shared.value), preferredColumns: [5, 3, 2, 1], spacing: 8) {
                 ForEach(Pane.allCases, id: \.self) { p in
                     Button { paneName = "\(p)" } label: {
                         Label(p.title, systemImage: p.icon)
                             .font(.app(13, weight: p == pane ? .semibold : .regular))
-                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Capsule().fill(.white.opacity(p == pane ? 0.22 : 0.06)))
                             .overlay(Capsule().strokeBorder(.white.opacity(0.18)))
                             .contentShape(Capsule())
@@ -658,8 +696,15 @@ private struct GeneralSettings: View {
                 LabeledContent(String(localized: "Version")) {
                     HStack(spacing: 12) {
                         Text(verbatim: Updater.current).foregroundStyle(.secondary)
-                        Button(String(localized: "Check Now")) { Task { await Updater.check(manual: true) } }
+                        if Updater.checks.status == .checking {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                        }
+                        Button(String(localized: "Check Now")) { Task { await Updater.check(manual: true, showResultInSettings: true) } }
+                            .disabled(Updater.checks.inFlight)
                     }
+                }
+                if let message = Updater.checks.status.message {
+                    Text(verbatim: message).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
                 LabeledContent(String(localized: "OpenCleaner engine")) {
                     Text(verbatim: engineVersion ?? "—").foregroundStyle(.secondary)
@@ -861,8 +906,14 @@ final class StatusStream {
     /// Focus-driven reads pass `ifOlderThan` so switching windows does not re-read every time.
     func refresh(ifOlderThan age: TimeInterval = 0, quiet: Bool = false) {
         guard !loading, Date().timeIntervalSince(lastRead) >= age else { return }
-        loading = true
         refreshTrash()
+        refreshMetrics(quiet: quiet)
+    }
+
+    /// After quitting an app, refresh just the resource readings without scanning the Trash.
+    func refreshMetrics(quiet: Bool = false) {
+        guard !loading else { return }
+        loading = true
         Task {
             let json = await readStatus()
             if json.ok.bool {

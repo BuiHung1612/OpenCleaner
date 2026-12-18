@@ -133,3 +133,6 @@
 
 "%@ items moved to the Recycle Bin (%@)." = "Đã chuyển %@ mục vào Thùng rác (%@).";
 "%@ items moved to the Recycle Bin." = "Đã chuyển %@ mục vào Thùng rác.";
+
+"Pages" = "Các trang";
+"Filter" = "Bộ lọc";

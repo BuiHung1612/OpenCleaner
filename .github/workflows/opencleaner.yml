@@ -200,6 +200,9 @@ jobs:
               }
           }
           Alive $p 'at the end'
+          # Windows PowerShell loads the native .NET UI Automation client out of the box.
+          powershell.exe -NoProfile -NonInteractive -File windows/check-uia.ps1 -AppProcessId $p.Id
+          if ($LASTEXITCODE -ne 0) { throw "UI Automation smoke failed ($LASTEXITCODE)" }
           Stop-Process -Id $p.Id
 
           # the same app in Vietnamese (Settings > General > Language), a few pages

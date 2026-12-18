@@ -180,7 +180,7 @@ struct DevToolsPage: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(on ? 0.12 : 0)))
-        .checkRow(on) {
+        .checkRow(on, enabled: !model.working) {
             guard !model.working else { return }
             if on { model.selected.remove(id) } else { model.selected.insert(id) }
         }

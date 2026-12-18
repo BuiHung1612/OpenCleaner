@@ -15,6 +15,7 @@ final class JunkModel {
     var expanded: Set<String> = []
     /// a group the review is limited to (Developer Tools opens it on "developer"); nil: all
     var onlyGroup: String?
+    var filter = ListFilter()
     /// a group whose ready rules are ticked when the review opens, because the user asked
     /// for exactly that ("Empty the Trash"); Clean still asks before anything goes
     var tickGroup: String?
@@ -47,7 +48,8 @@ final class JunkModel {
         return selected.intersection(shown)
     }
     var selectedBytes: Double {
-        rules.filter { activeSelection.contains($0.id.string ?? "") && $0.status.string == "ready" }
+        let active = activeSelection
+        return rules.filter { active.contains($0.id.string ?? "") && $0.status.string == "ready" }
             .map(selectedBytes(of:)).reduce(0, +)
     }
 
@@ -63,15 +65,21 @@ final class JunkModel {
     /// Parsed once per plan: the review reads a rule's items many times per redraw (sizes,
     /// sorting, ticks), and each read re-wrapped every [path, bytes] pair.
     func items(_ rule: JSON) -> [(path: String, bytes: Double)] {
-        let raw = rule.paths.array
-        guard let id = rule.id.string else { return Self.parse(raw) }
-        if let hit = itemsMemo[id], hit.count == raw.count { return hit.items }
-        let items = Self.parse(raw)
-        itemsMemo[id] = (raw.count, items)
-        return items
+        guard let id = rule.id.string else { return [] }
+        if let hit = itemsMemo[id] { return hit }
+        return phase == .scanning ? Self.parse(rule.paths.array) : []
     }
 
-    @ObservationIgnored private var itemsMemo: [String: (count: Int, items: [(path: String, bytes: Double)])] = [:]
+    @ObservationIgnored private var itemsMemo: [String: [(path: String, bytes: Double)]] = [:]
+
+    /// Only the current immutable engine plan populates this index. SwiftUI may call
+    /// a row from the old tree after a rescan; that row must not repopulate the cache.
+    private func installReviewedPlan(_ final: JSON) {
+        plan = final
+        for rule in rules {
+            if let id = rule.id.string { itemsMemo[id] = Self.parse(rule.paths.array) }
+        }
+    }
 
     private static func parse(_ raw: [JSON]) -> [(path: String, bytes: Double)] {
         raw.compactMap { pair in
@@ -79,18 +87,6 @@ final class JunkModel {
             guard p.count == 2, let path = p[0].string else { return nil }
             return (path, p[1].double ?? 0)
         }
-    }
-
-    func toggleRule(_ rule: JSON) {
-        guard let id = rule.id.string else { return }
-        let paths = Set(self.items(rule).map(\.path))
-        if selected.contains(id) && paths.isDisjoint(with: excluded) && !paths.contains(where: parts.isPartial) {
-            selected.remove(id)
-        } else {
-            selected.insert(id)
-        }
-        excluded.subtract(paths)
-        paths.forEach { parts.whole($0) }
     }
 
     func isOn(_ path: String, in rule: JSON) -> Bool {
@@ -107,7 +103,11 @@ final class JunkModel {
     }
 
     func toggleOpen(_ path: String) {
-        parts.toggleOpen(path) { [weak self] kids in self?.parts.children[path] = kids }
+        let generation = plan.plan.double
+        parts.toggleOpen(path) { [weak self] kids in
+            guard let self, self.phase == .review, self.plan.plan.double == generation else { return }
+            self.parts.children[path] = kids
+        }
     }
 
     func toggleItem(_ path: String, in rule: JSON) {
@@ -128,25 +128,29 @@ final class JunkModel {
         }
     }
 
-    /// Asks the app that holds a rule's items to quit (it may still ask to save), then scans
-    /// again once it has gone (or after 10 seconds), keeping the ticks and adding that rule.
-    func quit(_ bundleID: String, for rule: String) {
+    /// Quitting is not approval to clean a newly discovered folder. Across a rescan
+    /// retain only exact, whole roots; a partial subtree must be reviewed again.
+    func quit(_ bundleID: String) {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         running.forEach { $0.terminate() }
-        let keep = selected.union([rule])
+        let originalPlan = plan.plan.double
         Task {
             for _ in 0..<40 where running.contains(where: { !$0.isTerminated }) {
                 try? await Task.sleep(for: .milliseconds(250))
             }
-            scan(keeping: keep)
+            guard phase == .review, originalPlan == plan.plan.double else { return }
+            let full = Set(rules.flatMap { row in
+                items(row).filter { isOn($0.path, in: row) && !parts.isPartial($0.path) }.map(\.path)
+            })
+            scan(keepingOnly: full)
         }
     }
 
-    /// `keeping`: the rules to tick (those ready) instead of each rule's default.
-    func scan(keeping: Set<String>? = nil) {
+    func scan(keepingOnly: Set<String>? = nil) {
         job?.cancel()
         phase = .scanning
         plan = JSON(nil)
+        selected = []
         error = nil
         excluded = []
         expanded = []
@@ -171,15 +175,23 @@ final class JunkModel {
                 phase = .idle
                 return
             }
-            plan = final
-            // the group shown is gone from this scan: show them all
-            if let only = onlyGroup, !groups.contains(where: { $0.id.string == only }) { onlyGroup = nil }
-            // what each rule says, minus rows with nothing to do
-            selected = Set(rules.filter { rule in
-                rule.status.string == "ready" && (keeping.map { $0.contains(rule.id.string ?? "") } ?? rule.default.bool)
-            }.compactMap(\.id.string))
-            if keeping == nil { applyTickGroup() }
-            phase = .review
+            finishScan(final, keepingOnly: keepingOnly)
+        }
+    }
+
+    func finishScan(_ final: JSON, keepingOnly: Set<String>? = nil) {
+        installReviewedPlan(final)
+        if let only = onlyGroup, !groups.contains(where: { $0.id.string == only }) { onlyGroup = nil }
+        selected = []
+        excluded = []
+        phase = .review
+        if let keepingOnly {
+            for row in rules where row.status.string == "ready" {
+                setShown(keepingOnly, in: row, on: true)
+            }
+        } else {
+            selected = Set(rules.filter { $0.status.string == "ready" && $0.default.bool }.compactMap(\.id.string))
+            applyTickGroup()
         }
     }
 
@@ -189,26 +201,32 @@ final class JunkModel {
         guard phase == .idle else { return }
         reset()
         tickGroup = nil
-        plan = preview.plan
+        installReviewedPlan(preview.plan)
         phase = .review
     }
 
-    func clean() {
-        let selected = activeSelection
-        guard let planID = plan.plan.double, !selected.isEmpty else { return }
+    func beginReview() -> JunkApproval? {
+        let review = approval()
+        if review == nil { error = String(localized: "The selection could not be verified. Scan again before continuing.") }
+        return review
+    }
+
+    @discardableResult
+    func clean(_ approved: JunkApproval,
+               using run: @escaping ([String: Any]) -> AsyncStream<JSON> = { Engine.run($0, latestOnly: true) })
+        -> Task<Void, Never>? {
+        guard approval() == approved else {
+            if phase == .review { error = String(localized: "The selection changed. Review it again before continuing.") }
+            return nil
+        }
         job?.cancel()
         phase = .cleaning
+        error = nil
         cleanProgress = JSON(nil)
         job = Task {
             var final = JSON(nil)
-            let chosen = Set(rules.filter { selected.contains($0.id.string ?? "") }.flatMap { self.items($0).map(\.path) })
-                .subtracting(excluded)
-            let request: [String: Any] = [
-                "op": "clean", "plan": Int(planID), "rules": Array(selected), "skip": Array(excluded),
-                "parts": parts.request(chosen),
-            ]
             var shown = Date.distantPast
-            for await event in Engine.run(request, latestOnly: true) {
+            for await event in run(approved.request) {
                 switch event.event.string {
                 case "progress" where Date().timeIntervalSince(shown) >= Self.progressInterval:
                     cleanProgress = event
@@ -217,10 +235,12 @@ final class JunkModel {
                 default: break
                 }
             }
+            guard !Task.isCancelled else { return }
             if let message = final.error.string { error = message }
             outcome = final
             phase = .done
         }
+        return job
     }
 
     func stop() {
@@ -233,6 +253,7 @@ final class JunkModel {
         stop()
         phase = .idle
         onlyGroup = nil
+        filter = ListFilter()
         plan = JSON(nil)
         outcome = JSON(nil)
         selected = []
@@ -245,32 +266,31 @@ final class JunkModel {
 
 struct JunkPage: View {
     let tool: Tool
-    let model: JunkModel
+    @Bindable var model: JunkModel
     var goalOnly = false
-    @State private var confirming = false
-    @State private var filter = ListFilter()
+    @State private var pending: JunkApproval?
 
     var body: some View {
+        let choice = model.choices()
         VStack(spacing: 0) {
             switch model.phase {
             case .idle:
                 Intro(module: .tool(tool.id), subtitle: tool.subtitle, points: tool.points)
                 if let error = model.error { ErrorBanner(message: error) { model.scan() } }
             case .scanning, .review:
-                review
+                review(choice)
             case .cleaning, .done:
                 result
             }
-            bar
+            bar(choice)
         }
         .padding(.horizontal, Layout.side)
-        .confirmationDialog(
-            String(localized: "Permanently delete the selected junk? Estimated space freed: \(bytes(model.selectedBytes)). This cannot be undone."),
-            isPresented: $confirming
-        ) {
-            Button(String(localized: "Delete Permanently"), role: .destructive) { model.clean() }
-        } message: {
-            Text("Cleaned items skip the Trash.")
+        .sheet(item: $pending) { approved in
+            RemovalReviewSheet(title: String(localized: "Permanently delete the selected junk? Estimated space freed: \(bytes(approved.bytes)). This cannot be undone."),
+                               detail: String(localized: "Cleaned items skip the Trash."),
+                               targets: approved.targets, actionTitle: String(localized: "Delete Permanently"),
+                               current: model.approval() == approved, cancel: { pending = nil },
+                               confirm: { pending = nil; model.clean(approved) })
         }
     }
 
@@ -295,15 +315,12 @@ struct JunkPage: View {
         }
     }
 
-    private var review: some View {
+    private func review(_ choice: JunkChoices) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if model.phase == .review {
-                FilterBar(filter: $filter)
-                // one group at a time; Clean then acts on the group shown
-                let rules = model.groups.filter { model.onlyGroup == nil || $0.id.string == model.onlyGroup }
-                    .flatMap { shownRules($0) }.filter { $0.status.string == "ready" }
-                let ids = rules.compactMap(\.id.string)
+                if let error = model.error { ErrorBanner(message: error) }
+                FilterBar(filter: $model.filter)
                 HStack(spacing: 10) {
                     GroupFilter(options: model.groups.compactMap { g in
                         guard let id = g.id.string else { return nil }
@@ -313,10 +330,14 @@ struct JunkPage: View {
                     }, only: Binding(get: { model.onlyGroup }, set: { model.onlyGroup = $0 }))
                     Spacer(minLength: 0)
                     SelectAllButton(
-                        allOn: !ids.isEmpty && ids.allSatisfy(model.selected.contains),
-                        risky: rules.filter { !model.selected.contains($0.id.string ?? "") && !$0.default.bool }.count,
-                        select: { model.selected.formUnion(ids) },
-                        deselect: { model.selected.subtract(ids); model.excluded.subtract(rules.flatMap { model.items($0).map(\.path) }) })
+                        allOn: choice.allOn, risky: choice.risky,
+                        select: { model.setShown(choice, on: true) }, deselect: { model.setShown(choice, on: false) })
+                        .disabled(choice.visible == 0)
+                }
+                HiddenSelectionNotice(selected: choice.checked, hidden: choice.hidden, deselectHidden: model.deselectHidden)
+                if choice.outsideGroup > 0 {
+                    Text("Selected outside this group (not included): \(choice.outsideGroup).")
+                        .font(.app(12)).foregroundStyle(.dim)
                 }
             }
             ScrollView {
@@ -347,9 +368,9 @@ struct JunkPage: View {
                             Text("Looking through caches, logs and app data…").foregroundStyle(.dim)
                         }
                         .padding(8)
-                    } else if model.phase == .review, !filter.query.isEmpty, model.groups.allSatisfy({ shownRules($0).isEmpty }) {
+                    } else if model.phase == .review, !model.filter.query.isEmpty, model.groups.filter({ model.onlyGroup == nil || $0.id.string == model.onlyGroup }).allSatisfy({ shownRules($0).isEmpty }) {
                         EmptyState(symbol: "magnifyingglass", title: String(localized: "No matches"),
-                                   message: String(localized: "Nothing found matches “\(filter.query)”."))
+                                   message: String(localized: "Nothing found matches “\(model.filter.query)”."))
                     }
                 }
                 // fill the panel even before the first rows arrive
@@ -364,24 +385,27 @@ struct JunkPage: View {
 
     /// A rule stays when its title or one of its items matches the search.
     private func shownRules(_ group: JSON) -> [JSON] {
-        filter.sorted(group.rules.array.filter { filter.matches(tr($0.title.string ?? "")) || model.items($0).contains { filter.matches($0.path) } },
+        model.filter.sorted(group.rules.array.filter { model.filter.matches(tr($0.title.string ?? "")) || !model.matchingItems($0).isEmpty },
                       name: { tr($0.title.string ?? "") }, size: { $0.bytes.double ?? 0 })
     }
 
     /// All of a rule's items when its title matches, else the items whose path does.
     private func shownItems(_ rule: JSON) -> [(path: String, bytes: Double)] {
-        let all = model.items(rule)
-        let items = filter.matches(tr(rule.title.string ?? "")) ? all : all.filter { filter.matches($0.path) }
-        return filter.sorted(items, name: { URL(fileURLWithPath: $0.path).lastPathComponent }, size: \.bytes)
+        model.filter.sorted(model.matchingItems(rule), name: { URL(fileURLWithPath: $0.path).lastPathComponent }, size: \.bytes)
     }
 
     private func ruleRow(_ rule: JSON) -> some View {
         let id = rule.id.string ?? ""
-        let ready = rule.status.string == "ready" && model.phase == .review
-        let on = model.selected.contains(id)
-        let items = model.items(rule)
-        let partial = on && items.contains { model.excluded.contains($0.path) || model.parts.isPartial($0.path) }
-        let open = model.expanded.contains(id)
+        let all = model.items(rule)
+        let ready = rule.status.string == "ready" && model.phase == .review && !all.isEmpty && rule.items.double == Double(all.count)
+        let items = model.matchingItems(rule)
+        let checked = model.selected.contains(id) ? items.filter { !model.excluded.contains($0.path) } : []
+        let on = !checked.isEmpty
+        let partial = on && (checked.count < items.count || checked.contains { model.parts.isPartial($0.path) })
+        let pathMatch = ready && !model.filter.matches(tr(rule.title.string ?? ""))
+        let open = pathMatch || model.expanded.contains(id)
+        let total = pathMatch ? items.reduce(0) { $0 + $1.bytes } : rule.bytes.double ?? 0
+        let picked = checked.reduce(0) { $0 + model.parts.bytes($1.path, whole: $1.bytes) }
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: partial ? "minus.circle.fill" : on && ready ? "checkmark.circle.fill" : "circle")
@@ -393,7 +417,7 @@ struct JunkPage: View {
                         HStack(spacing: 8) {
                             Text("Skipped while \(app) is open").font(.app(12)).foregroundStyle(Color.warn)
                             if let bundleID = rule.in_use_id.string, model.phase == .review {
-                                Button(String(localized: "Quit \(app)")) { model.quit(bundleID, for: id) }
+                                Button(String(localized: "Quit \(app)")) { model.quit(bundleID) }
                                     .controlSize(.small)
                                     .help(String(localized: "Quit it, then scan again: this row can then be cleaned"))
                             }
@@ -404,13 +428,13 @@ struct JunkPage: View {
                 }
                 Spacer()
                 if rule.status.string != "in_use" {
-                    Text(verbatim: sizeText(rule.bytes.double ?? 0, selected: model.selectedBytes(of: rule), partial: partial))
+                    Text(verbatim: sizeText(total, selected: picked, partial: partial))
                         .font(.app(14)).monospacedDigit()
                 } else if let held = rule.bytes.double, held > 0 {
                     // what quitting the app frees
                     Text(verbatim: shortBytes(held)).font(.app(14)).monospacedDigit().foregroundStyle(.dim)
                 }
-                if ready && !items.isEmpty {
+                if ready && !items.isEmpty && !pathMatch {
                     Button {
                         if open { model.expanded.remove(id) } else { model.expanded.insert(id) }
                     } label: {
@@ -425,9 +449,9 @@ struct JunkPage: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .checkRow(on && ready, partial: partial) {
+            .checkRow(on && ready, partial: partial, enabled: ready) {
                 guard ready else { return }
-                model.toggleRule(rule)
+                model.setShown(Set(items.map(\.path)), in: rule, on: checked.count != items.count)
             }
             if open && ready {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -505,7 +529,7 @@ struct JunkPage: View {
         }
     }
 
-    private var bar: some View {
+    private func bar(_ choice: JunkChoices) -> some View {
         ActionBar {
             if !goalOnly && (model.phase == .review || model.phase == .done) {
                 Button(String(localized: "Start Over")) { model.reset() }.buttonStyle(.pill)
@@ -515,9 +539,14 @@ struct JunkPage: View {
             case .idle: BigButton(title: String(localized: "Scan"), returnKey: true) { model.scan() }
             case .scanning, .cleaning: BigButton(title: "", busy: true) {}
             case .review:
-                BigButton(title: String(localized: "Delete Permanently")) { confirming = true }
-                    .disabled(model.selectedBytes == 0)
-                    .opacity(model.selectedBytes == 0 ? 0.5 : 1)
+                if choice.hidden > 0 {
+                    BigButton(title: String(localized: "Show selected items")) { model.showSelected() }
+                } else {
+                    BigButton(title: String(localized: "Delete Permanently")) {
+                        pending = model.beginReview()
+                    }
+                    .disabled(choice.checked == 0)
+                }
             case .done:
                 if !goalOnly { BigButton(title: String(localized: "Scan"), returnKey: true) { model.scan() } }
             }
@@ -525,7 +554,7 @@ struct JunkPage: View {
             if model.phase == .scanning {
                 Button(String(localized: "Stop")) { model.stop() }.buttonStyle(.pill).keyboardShortcut(.cancelAction)
             } else if model.phase == .review {
-                Text(verbatim: bytes(model.selectedBytes)).font(.app(17, weight: .semibold)).monospacedDigit()
+                Text(verbatim: bytes(choice.bytes)).font(.app(17, weight: .semibold)).monospacedDigit()
             }
         }
     }

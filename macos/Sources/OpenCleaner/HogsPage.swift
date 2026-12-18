@@ -118,7 +118,7 @@ struct HogsPage: View {
         }
     }
 
-    private static func reason(_ code: String) -> String {
+    static func reason(_ code: String) -> String {
         switch code {
         case "spinning": String(localized: "Stuck in a loop: busy for a long time")
         case "heavy_memory": String(localized: "Uses a lot of memory")

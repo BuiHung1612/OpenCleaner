@@ -16,6 +16,83 @@ enum AutoClean {
         }
     }
 
+    struct Selection: Equatable {
+        let plan: Int
+        let rules: [String]
+        let bytes: Double
+    }
+
+    struct Summary: Equatable {
+        let freedBytes: Double
+        let removed: Int
+        let skipped: Int
+        let failed: Int
+        let cancelled: Bool
+
+        var complete: Bool { !cancelled && skipped == 0 && failed == 0 }
+
+        var title: String {
+            if cancelled { return String(localized: "Cleaning stopped") }
+            if !complete { return String(localized: "Cleaning finished with issues") }
+            if removed == 0 { return String(localized: "Nothing was removed") }
+            return String(localized: "Freed \(bytes(freedBytes))")
+        }
+
+        var detail: String {
+            String(localized: "\(bytes(freedBytes)) freed. \(removed) removed, \(skipped) skipped, \(failed) failed.")
+        }
+    }
+
+    struct JobError: LocalizedError {
+        let errorDescription: String?
+        init(_ detail: String) { errorDescription = detail }
+    }
+
+    /// Engine.run finishes the Swift stream on "done"; progress is never a replacement for a final result.
+    private static func terminal(in events: AsyncStream<JSON>, named name: String, missing: String) async throws -> JSON {
+        var result: JSON?
+        for await event in events {
+            if event.event.string == "error" || event.error.string != nil {
+                throw JobError(event.error.string ?? missing)
+            }
+            if event.event.string == name { result = event }
+        }
+        try Task.checkCancellation()
+        guard let result else { throw JobError(missing) }
+        return result
+    }
+
+    /// nil means a complete, valid plan with no eligible default rules, not a failed scan.
+    static func selection(from events: AsyncStream<JSON>) async throws -> Selection? {
+        let missing = String(localized: "The scan did not finish.")
+        let plan = try await terminal(in: events, named: "plan", missing: missing)
+        if plan.cancelled.bool { throw CancellationError() }
+        guard plan.cancelled.raw as? Bool == false, !plan.cached.bool,
+              let id = plan.plan.double.flatMap(Int.init(exactly:)), id > 0,
+              plan.groups.raw is [Any],
+              plan.groups.array.allSatisfy({ group in
+                  guard let groupID = group.id.raw as? String, group.rules.raw is [Any] else { return false }
+                  return group.rules.array.allSatisfy { rule in
+                      rule.group.string == groupID && !(rule.id.raw as? String ?? "").isEmpty
+                          && rule.default.raw is Bool && ["ready", "in_use", "empty"].contains(rule.status.string ?? "")
+                          && rule.bytes.double.map { $0.isFinite && $0 >= 0 } == true
+                  }
+              }) else { throw JobError(missing) }
+        let rules = safeRules(plan)
+        guard !rules.isEmpty else { return nil }
+        return Selection(plan: id, rules: rules.compactMap(\.id.string), bytes: rules.compactMap(\.bytes.double).reduce(0, +))
+    }
+
+    static func summary(from events: AsyncStream<JSON>) async throws -> Summary {
+        let missing = String(localized: "The engine did not confirm the result. Check History before cleaning again.")
+        let result = try await terminal(in: events, named: "cleaned", missing: missing)
+        func count(_ json: JSON) -> Int? { json.double.flatMap(Int.init(exactly:)).flatMap { $0 >= 0 ? $0 : nil } }
+        guard let bytes = result.bytes.double, bytes.isFinite, bytes >= 0,
+              let removed = count(result.removed), let skipped = count(result.skipped), let failed = count(result.failed),
+              let cancelled = result.cancelled.raw as? Bool else { throw JobError(missing) }
+        return .init(freedBytes: bytes, removed: removed, skipped: skipped, failed: failed, cancelled: cancelled)
+    }
+
     static func isDue(last: Date?, now: Date, monthly: Bool, calendar: Calendar = .current) -> Bool {
         guard let last, let next = calendar.date(byAdding: monthly ? .month : .weekOfYear, value: 1, to: last) else { return true }
         return now >= next
@@ -33,11 +110,12 @@ final class Automation: ObservableObject {
     static let shared = Automation()
 
     static let autoCleanKey = "autoClean", periodKey = "autoCleanPeriod", lastCleanKey = "autoCleanLast"
+    private static let lastAttemptKey = "autoCleanLastAttempt"
     static let lowDiskKey = "lowDiskAlert", lowDiskGBKey = "lowDiskGB", lowDiskNotifiedKey = "lowDiskNotified"
     static let watchKey = "watchFolders", watchGBKey = "watchGB"
     static let menuBarKey = "showMenuBar"
 
-    private var busy = false
+    @Published private(set) var busy = false
     /// The page the main window should show next (set by a notification click).
     @Published var openModule: Module?
     private var loop: Task<Void, Never>?
@@ -82,15 +160,23 @@ final class Automation: ObservableObject {
     }
 
     func runScheduleIfDue() async {
+        let lastAttempt = defaults.object(forKey: Self.lastAttemptKey) as? Date ?? defaults.object(forKey: Self.lastCleanKey) as? Date
         guard defaults.bool(forKey: Self.autoCleanKey), !busy,
-              AutoClean.isDue(last: defaults.object(forKey: Self.lastCleanKey) as? Date, now: Date(),
-                              monthly: defaults.string(forKey: Self.periodKey) == "monthly") else { return }
+              AutoClean.isDue(last: lastAttempt, now: Date(), monthly: defaults.string(forKey: Self.periodKey) == "monthly") else { return }
         busy = true
         defer { busy = false }
-        // stamped before running: a failing clean is retried next period, not every hour
-        defaults.set(Date(), forKey: Self.lastCleanKey)
-        guard let found = await Self.scan() else { return }
-        await finish(found)
+        // An unsuccessful attempt shouldn't spam hourly, but it isn't a successful clean either.
+        defaults.set(Date(), forKey: Self.lastAttemptKey)
+        do {
+            if let found = try await AutoClean.selection(from: Engine.run(["op": "scan"])) {
+                guard await finish(found, manual: false) else { return }
+            }
+            defaults.set(Date(), forKey: Self.lastCleanKey)
+        } catch is CancellationError {
+            // No cleaning was started, and no successful run is recorded.
+        } catch {
+            Self.notify(String(localized: "System Junk scan failed"), error.localizedDescription)
+        }
     }
 
     /// The menu's "Clean System Junk…": scan, show the size, clean only after OK.
@@ -98,8 +184,16 @@ final class Automation: ObservableObject {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        guard let found = await Self.scan() else {
-            return Self.notify(String(localized: "Nothing to clean"), "")
+        let found: AutoClean.Selection
+        do {
+            guard let selection = try await AutoClean.selection(from: Engine.run(["op": "scan"])) else {
+                return Self.report(String(localized: "Nothing to clean"), String(localized: "No eligible default items were found."), manual: true)
+            }
+            found = selection
+        } catch is CancellationError {
+            return Self.report(String(localized: "Scan stopped"), String(localized: "No cleaning was started."), manual: true)
+        } catch {
+            return Self.report(String(localized: "System Junk scan failed"), error.localizedDescription, manual: true)
         }
         NSApp.activate()
         let alert = NSAlert()
@@ -108,29 +202,36 @@ final class Automation: ObservableObject {
         alert.addButton(withTitle: String(localized: "Clean"))
         alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        await finish(found)
+        _ = await finish(found, manual: true)
     }
 
-    private func finish(_ found: (plan: Int, rules: [String], bytes: Double)) async {
-        var outcome = JSON(nil)
-        for await event in Engine.run(["op": "clean", "plan": found.plan, "rules": found.rules]) where event.event.string == "cleaned" {
-            outcome = event
+    private func finish(_ found: AutoClean.Selection, manual: Bool) async -> Bool {
+        do {
+            let summary = try await AutoClean.summary(from: Engine.run(["op": "clean", "plan": found.plan, "rules": found.rules]))
+            Self.report(summary.title, summary.detail, manual: manual)
+            await updateFree()
+            return summary.complete
+        } catch is CancellationError {
+            Self.report(String(localized: "Cleaning stopped"),
+                        String(localized: "The engine did not confirm the result. Check History before cleaning again."), manual: manual)
+            return false
+        } catch {
+            Self.report(String(localized: "Cleaning failed"), error.localizedDescription, manual: manual)
+            return false
         }
-        if let error = outcome.error.string {
-            Self.notify(String(localized: "Cleaning failed"), error)
+    }
+
+    /// An explicitly requested result remains visible even with macOS notifications turned off.
+    private static func report(_ title: String, _ detail: String, manual: Bool) {
+        if manual {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = detail
+            alert.runModal()
         } else {
-            Self.notify(String(localized: "Freed \(bytes(outcome.bytes.double ?? 0))"), "")
+            notify(title, detail)
         }
-        await updateFree()
-    }
-
-    /// A System Junk scan reduced to the safe rules; nil when there is nothing to clean.
-    nonisolated private static func scan() async -> (plan: Int, rules: [String], bytes: Double)? {
-        var plan = JSON(nil)
-        for await event in Engine.run(["op": "scan"]) where event.event.string == "plan" { plan = event }
-        let rules = AutoClean.safeRules(plan)
-        guard let id = plan.plan.double, !rules.isEmpty else { return nil }
-        return (Int(id), rules.compactMap(\.id.string), rules.compactMap(\.bytes.double).reduce(0, +))
     }
 
     /// Once a week at most per folder.

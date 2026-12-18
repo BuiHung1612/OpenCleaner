@@ -33,7 +33,8 @@ private func tips(_ status: [String: Any]) -> [DashboardPage.Suggestion] {
 }
 
 @Test func healthReportsTheWorstProblem() {
-    let ok = DashboardPage.health(status: JSON(["memory": ["pressure": "normal"]]), thermal: .nominal)
+    let ok = DashboardPage.health(status: JSON(["memory": ["pressure": "normal", "swap_total": 0, "swap_used": 0],
+                                                "disks": [["mount": "/", "total": 100, "used": 30]]] as [String: Any]), thermal: .nominal)
     #expect(ok.level == .good && ok.target == nil)
     let warn = DashboardPage.health(status: JSON(["memory": ["pressure": "warning"]]), thermal: .nominal)
     #expect(warn.level == .attention && warn.target == .memory)
@@ -58,4 +59,25 @@ private func tips(_ status: [String: Any]) -> [DashboardPage.Suggestion] {
     #expect(DashboardPage.swapActivity(JSON(["swapouts_per_s": 80])) == "Swapping heavily")
     #expect(DashboardPage.swapActivity(JSON(["swapouts_per_s": 0, "swapins_per_s": 0])) == "Not swapping")
     #expect(DashboardPage.swapActivity(JSON([:])) == nil)
+}
+
+@Test func dashboardHealthLabelsUnknownAndOldReadingsInsteadOfGood() {
+    let now = Date()
+    let healthy = JSON(["memory": ["pressure": "normal", "swap_total": 10, "swap_used": 1],
+                        "disks": [["mount": "/", "total": 100, "used": 50]]] as [String: Any])
+    func display(_ updated: Date?, _ loading: Bool = false, _ failed: Bool = false) -> DashboardPage.Health.Level {
+        DashboardPage.displayHealth(status: healthy, thermal: .nominal, updatedAt: updated,
+                                    loading: loading, failed: failed, now: now).level
+    }
+    #expect(display(nil) == .loading)
+    #expect(display(nil, true) == .loading)
+    #expect(display(nil, false, true) == .unavailable)
+    #expect(display(now, true) == .stale)
+    #expect(display(now, false, true) == .stale)
+    #expect(display(now - DashboardPage.healthFreshFor) == .stale)
+    #expect(display(now) == .good)
+    #expect(DashboardPage.health(status: JSON(nil), thermal: .nominal).level == .incomplete)
+    #expect(DashboardPage.health(status: JSON(["memory": ["pressure": "normal"]]), thermal: .nominal).level == .incomplete)
+    let missingSwap = JSON(["memory": ["pressure": "normal"], "disks": [["total": 100, "used": 40]]] as [String: Any])
+    #expect(DashboardPage.health(status: missingSwap, thermal: .fair).level == .incomplete)
 }

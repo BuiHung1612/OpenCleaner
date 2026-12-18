@@ -788,3 +788,92 @@
 "Xcode compiler caches" = "Cache biên dịch Xcode";
 "Xcode rebuilds the module and SDK caches; the next build may take longer." = "Xcode sẽ tạo lại cache mô-đun và SDK; lần build tiếp theo có thể lâu hơn.";
 "Close" = "Đóng";
+"Restoring…" = "Đang khôi phục…";
+"Retry failed items" = "Thử lại các mục lỗi";
+"Restoration problems (%lld)" = "Mục khôi phục bị lỗi (%lld)";
+
+/* Filtered selection and explicit removal review */
+"Selected: %lld. Hidden by this filter: %lld." = "Đã chọn %1$lld mục; bộ lọc đang ẩn %2$lld mục.";
+"Selected outside this group (not included): %lld." = "%lld mục đã chọn ở các nhóm khác không nằm trong lần dọn này.";
+"Show selected items" = "Hiện các mục đã chọn";
+"The selection changed. Review it again before continuing." = "Lựa chọn đã thay đổi. Hãy kiểm tra lại trước khi tiếp tục.";
+
+"Quick Look (⌘Y)" = "Xem nhanh (⌘Y)";
+
+"Selection unavailable" = "Không thể chọn mục này";
+
+"Summary only" = "Chỉ hiển thị tổng hợp";
+
+"Opens this folder." = "Mở thư mục này.";
+
+/* Dashboard, System Junk, Permissions and update feedback. */
+"Refresh to try reading system status again." = "Bấm Làm mới để đọc lại trạng thái hệ thống.";
+"Waiting for the first system reading." = "Đang chờ số liệu hệ thống đầu tiên.";
+"Refreshing. The figures shown are from the previous reading." = "Đang làm mới. Số liệu đang hiển thị là của lần đọc trước.";
+"The last refresh failed. The figures shown are from the previous reading." = "Lần làm mới vừa rồi không thành công. Số liệu đang hiển thị là của lần đọc trước.";
+"Refresh for current figures." = "Bấm Làm mới để xem số liệu hiện tại.";
+"Some health readings are unavailable." = "Chưa có đủ số liệu để đánh giá tình trạng hệ thống.";
+"Reading system status" = "Đang đọc trạng thái hệ thống";
+"Status unavailable" = "Chưa đọc được trạng thái";
+"Partial reading" = "Chỉ có một phần số liệu";
+"Previous reading" = "Số liệu lần trước";
+"Cleaning stopped" = "Đã dừng dọn";
+"Cleaning finished with issues" = "Một số mục chưa được dọn";
+"Nothing was removed" = "Không có mục nào bị xóa";
+"%@ freed. %lld removed, %lld skipped, %lld failed." = "Đã giải phóng %1$@. Đã xóa %2$lld mục, bỏ qua %3$lld mục, %4$lld mục bị lỗi.";
+"The engine did not confirm the result. Check History before cleaning again." = "Chưa nhận được kết quả dọn. Hãy kiểm tra Lịch sử trước khi dọn lại.";
+"System Junk scan failed" = "Không quét được rác hệ thống";
+"No eligible default items were found." = "Không tìm thấy mục nào có thể dọn theo lựa chọn mặc định.";
+"Scan stopped" = "Đã dừng quét";
+"No cleaning was started." = "Chưa bắt đầu dọn.";
+"System Junk is busy…" = "Đang xử lý rác hệ thống…";
+"GitHub returned HTTP %lld. Please try again later." = "GitHub trả về mã HTTP %lld. Vui lòng thử lại sau.";
+"Software update" = "Cập nhật phần mềm";
+"Couldn't check for updates" = "Không kiểm tra được bản cập nhật";
+"Checking for updates…" = "Đang kiểm tra bản cập nhật…";
+"No public OpenCleaner release was found." = "Không tìm thấy bản phát hành OpenCleaner công khai.";
+"No newer release is available." = "Không có bản phát hành nào mới hơn bản đang dùng.";
+"Couldn't check for updates: %@" = "Không kiểm tra được bản cập nhật: %@";
+"Missing from Full Disk Access? Click + and select the copy of OpenCleaner you use. After allowing access, quit and reopen that copy." = "Không thấy OpenCleaner trong mục Truy cập toàn bộ ổ đĩa? Bấm + và chọn đúng bản OpenCleaner bạn đang dùng. Sau khi cấp quyền, hãy thoát và mở lại bản đó.";
+"Open settings for %@" = "Mở cài đặt cho mục %@";
+"Reopen OpenCleaner after granting Full Disk Access" = "Mở lại OpenCleaner sau khi cấp quyền Truy cập toàn bộ ổ đĩa";
+"Paths to review: %lld" = "Số đường dẫn cần kiểm tra: %lld";
+"Groups with all copies selected: %lld. These groups are skipped to keep at least one copy." = "Đã chọn mọi bản sao trong %lld nhóm. Các nhóm này sẽ được bỏ qua để giữ lại ít nhất một bản.";
+"Permanently delete the selected files or folders? Estimated space freed: %@." = "Xóa vĩnh viễn các tệp hoặc thư mục đã chọn? Ước tính giải phóng %@.";
+"At least %@" = "Ít nhất %@";
+"The selection could not be verified. Scan again before continuing." = "Không xác minh được các mục đã chọn. Hãy quét lại trước khi tiếp tục.";
+"Deselect hidden" = "Bỏ chọn các mục ẩn";
+
+/* Dashboard -> Process Doctor */
+"High" = "Cao";
+"Checking processes" = "Đang kiểm tra tiến trình";
+"Quit?" = "Thoát?";
+"Force quit process?" = "Buộc dừng tiến trình?";
+"%@ (PID %d). Save your work first. Unsaved changes could be lost." = "%@ (PID %d). Hãy lưu công việc trước. Các thay đổi chưa lưu có thể bị mất.";
+"Before quitting" = "Trước khi thoát";
+"After quitting" = "Sau khi thoát";
+"Current reading" = "Số đo hiện tại";
+"These are short samples, not a guarantee of sustained improvement." = "Đây là các mẫu đo ngắn, không bảo đảm hiệu năng sẽ cải thiện lâu dài.";
+"No matching process is currently available to quit." = "Hiện không có tiến trình phù hợp có thể thoát.";
+"Showing %lld of %lld matching processes." = "Đang hiển thị %lld trên %lld tiến trình phù hợp.";
+"Matching processes: %lld" = "Tiến trình phù hợp: %lld";
+"CPU (per core): %@" = "CPU (theo một lõi): %@";
+"Process memory: %@" = "Bộ nhớ tiến trình: %@";
+"Mac memory pressure: %@" = "Áp lực bộ nhớ của máy Mac: %@";
+"%@ (PID %d)" = "%@ (PID %d)";
+"Quit Process" = "Thoát tiến trình";
+"Force quit %@, PID %d" = "Buộc dừng %@, PID %d";
+"Quit %@, PID %d" = "Thoát %@, PID %d";
+"High use alone does not mean this process is stuck." = "Mức sử dụng cao không nhất thiết có nghĩa là tiến trình bị treo.";
+"Review %@ in Process Doctor" = "Kiểm tra %@ trong Bác sĩ tiến trình";
+"This process is no longer available to quit." = "Tiến trình này không còn có thể thoát.";
+"Quit confirmed." = "Đã xác nhận thoát.";
+"It is still running. Check the app for a save prompt or try again." = "Tiến trình vẫn đang chạy. Hãy kiểm tra xem ứng dụng có đang hỏi lưu hay không, hoặc thử lại.";
+"Could not read this process. Refresh and try again." = "Không đọc được tiến trình này. Hãy làm mới rồi thử lại.";
+"macOS could not ask this app to quit." = "macOS không thể yêu cầu ứng dụng này thoát.";
+
+"Process memory is not the amount of RAM freed." = "Bộ nhớ tiến trình không phải là lượng RAM đã giải phóng.";
+"Memory pressure is high. Review apps using the most memory." = "Áp lực bộ nhớ đang cao. Xem lại các ứng dụng dùng nhiều bộ nhớ nhất.";
+"Swap use is high. Review apps using the most memory." = "Mức sử dụng bộ nhớ hoán đổi đang cao. Xem lại các ứng dụng dùng nhiều bộ nhớ nhất.";
+"Memory pressure is high. Review memory use, including %@." = "Áp lực bộ nhớ đang cao. Kiểm tra mức sử dụng bộ nhớ, gồm cả %@.";
+"Quit this app normally. Its process cannot be stopped here." = "Hãy thoát ứng dụng theo cách thông thường. Không thể dừng tiến trình của ứng dụng tại đây.";

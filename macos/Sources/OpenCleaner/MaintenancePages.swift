@@ -157,7 +157,7 @@ struct OptimizePage: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(on ? 0.12 : 0)))
-        .checkRow(on) {
+        .checkRow(on, enabled: !running) {
             guard !running else { return }
             if on { selected.remove(id) } else { selected.insert(id) }
         }

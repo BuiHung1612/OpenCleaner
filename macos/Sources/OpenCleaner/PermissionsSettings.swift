@@ -16,6 +16,10 @@ struct PermissionsSettings: View {
                     pane: "com.apple.preference.security?Privacy_AllFiles",
                     reopen: true,
                     checkInSettings: true)
+            } footer: {
+                Note("Missing from Full Disk Access? Click + and select the copy of OpenCleaner you use. After allowing access, quit and reopen that copy.")
+            }
+            Section {
                 row(icon: "app.badge.checkmark",
                     title: String(localized: "App Management"),
                     why: String(localized: "Uninstall apps and slim them. macOS asks the first time; allow it here if you declined."),
@@ -26,8 +30,6 @@ struct PermissionsSettings: View {
                     why: String(localized: "Report scheduled cleaning and warn when the disk is almost full."),
                     granted: notifications,
                     pane: "com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")
-            } footer: {
-                Note("Not in the list? Click + under the list and choose OpenCleaner in Applications. After granting Full Disk Access to the copy of OpenCleaner you use, quit and reopen it.")
             }
         }
         .formStyle(.grouped)
@@ -42,6 +44,7 @@ struct PermissionsSettings: View {
     private func row(icon: String, title: String, why: String, granted: Bool?, pane: String, reopen: Bool = false, checkInSettings: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon).font(.title2).foregroundStyle(.secondary).frame(width: 28)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(verbatim: title).fontWeight(.medium)
@@ -59,14 +62,16 @@ struct PermissionsSettings: View {
                 Button(String(localized: "Open Settings")) {
                     if let url = URL(string: "x-apple.systempreferences:\(pane)") { NSWorkspace.shared.open(url) }
                 }
+                .accessibilityLabel(String(localized: "Open settings for \(title)"))
                 if reopen {
                     Button(String(localized: "Reopen OpenCleaner"), action: relaunchApp)
+                        .accessibilityLabel(String(localized: "Reopen OpenCleaner after granting Full Disk Access"))
                         .help(String(localized: "Allowed already? macOS applies it when OpenCleaner starts again."))
                 }
             }
         }
         .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder private func status(_ granted: Bool?) -> some View {

@@ -2,8 +2,9 @@
 //! belongs to the page, content on glass panels, the big round button centred at the
 //! bottom with pill buttons beside it. Each paint registers the areas that act on a click.
 
-use super::gfx::{Align, Canvas, Fonts, R, WHITE, amber, argb, backdrop, dim, ease_out, fg, hex, light, mint, motion, spring};
+use super::gfx::{Align, Canvas, Fonts, R, WHITE, choice_fill, choice_ink, contrast, disabled_ink, amber, argb, backdrop, dim, ease_out, fg, hex, light, mint, motion, spring};
 use super::auto;
+use crate::access_model::{Group, Kind, Model as AccessModel, Item as AccessItem, check as check_kind};
 use crate::space_rows::{self, Control as SpaceControl, Snapshot as SpaceSnapshot};
 use std::rc::Rc;
 use super::jobs::{self, Job};
@@ -205,7 +206,7 @@ const LOCK: char = '\u{E72E}';
 
 // ---------------------------------------------------------------- actions
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Go(Module),
     DashRefresh,
@@ -559,6 +560,8 @@ pub struct State {
     pub fonts: Fonts,
     module: Module,
     hits: Vec<(R, Action)>,
+    access_model: AccessModel<Action>,
+    access_items: Vec<(R, Option<Action>, String, Kind, bool)>,
     mouse: (f32, f32),
     /// the scrollable area of this paint and how tall its content is
     view: Option<(R, f32)>,
@@ -652,6 +655,8 @@ impl State {
             fonts: Fonts::default(),
             module: Module::Dashboard,
             hits: Vec::new(),
+            access_model: AccessModel::default(),
+            access_items: Vec::new(),
             mouse: (-1.0, -1.0),
             view: None,
             hit_clip: None,
@@ -813,7 +818,64 @@ impl State {
         *s = (*s + dy).clamp(0.0, max);
     }
 
-    fn hit(&mut self, r: R, a: Action) {
+    pub fn access_target(&mut self, id: accesskit::NodeId, request: accesskit::Action) -> Option<Action> {
+        let a = self.access_model.target(id)?;
+        if !self.hits.iter().any(|(_, current)| *current == a) { return None; }
+        if matches!(request, accesskit::Action::Expand | accesskit::Action::Collapse) {
+            let open = match &a {
+                Action::JunkExpand(rule) => self.junk.expanded.contains(rule),
+                Action::JunkOpen(path) => self.junk.parts.open.contains(path),
+                Action::PickOpen(m, i) => self.pick(*m).parts.open.contains(&self.pick_path(*m, *i)),
+                _ => return None,
+            };
+            if open == (request == accesskit::Action::Expand) { return None; }
+        }
+        self.space.row_focus = None;
+        if self.module == Module::SpaceLens && let Some(snapshot) = self.space.listing() {
+            self.space.row_focus = match &a {
+                Action::SpaceToggle(i, ..) => Some(SpaceControl { row: *i, visit: false }),
+                Action::SpaceOpen(Some(path)) | Action::Reveal(path) => snapshot.rows.iter().position(|e| e.path == *path).map(|row| SpaceControl { row, visit: true }),
+                _ => None,
+            };
+        }
+        self.focus = Some(a.clone());
+        Some(a)
+    }
+
+    pub fn access_focus_update(&mut self, id: accesskit::NodeId) -> Option<accesskit::TreeUpdate> {
+        self.access_model.focus_target(id)
+    }
+
+    /// Both native semantics and the pointer use exactly the visible portion of a control.
+    fn capture(&mut self, r: R, a: Option<Action>, name: &str, kind: Kind, enabled: bool) {
+        if !super::accessibility::active() { return; }
+        let rect = match self.hit_clip { Some(c) => r.clipped(c), None => Some(r) };
+        if let Some(r) = rect {
+            self.access_items.push((r, a, crate::i18n::tr(name).into_owned(), kind, enabled));
+        }
+    }
+
+    pub fn accessibility_update(&mut self, c: &Canvas, w: f32, h: f32) -> Option<accesskit::TreeUpdate> {
+        if !super::accessibility::active() { return None; }
+        let view = R::new(0., 0., w, h);
+        let mut entries = std::mem::take(&mut self.access_items);
+        let controls = entries.len();
+        for (r, name) in c.spoken_text(view) {
+            // The same on-screen caption is already the control's accessible name.
+            if !entries[..controls].iter().any(|(b, _, label, _, _)| b.intersects(&r) && label == name) {
+                entries.push((r, None, name.to_string(), Kind::Text, true));
+            }
+        }
+        // Sidebar then content, in visual reading order (stable for coincident labels).
+        entries.sort_by(|a,b| (a.0.x >= 264.).cmp(&(b.0.x >= 264.)).then(a.0.y.total_cmp(&b.0.y)).then(a.0.x.total_cmp(&b.0.x)));
+        let bounds = |r: R| accesskit::Rect::new((r.x*c.s).into(), (r.y*c.s).into(), (r.right()*c.s).into(), (r.bottom()*c.s).into());
+        let items = entries.into_iter().filter_map(|(r, action, name, kind, enabled)| {
+            Some(AccessItem { bounds: bounds(r.clipped(view)?), action, name, kind, enabled })
+        }).collect();
+        self.access_model.frame(&crate::i18n::tr(&self.module.title()), items, self.focus.as_ref(), bounds(view))
+    }
+
+    fn hit(&mut self, r: R, a: Action, name: &str, kind: Kind) {
         self.focusables.push((r, self.hit_clip, a.clone()));
         let r = match self.hit_clip {
             Some(c) => {
@@ -826,6 +888,7 @@ impl State {
             }
             None => r,
         };
+        if super::accessibility::active() { self.capture(r, Some(a.clone()), name, kind, true); }
         self.hits.push((r, a));
     }
 
@@ -1228,6 +1291,7 @@ impl State {
 
     pub fn draw(&mut self, c: &mut Canvas, w: f32, h: f32) {
         self.hits.clear();
+        self.access_items.clear();
         self.view = None;
         self.focusables.clear();
         self.space.focus_span = None;
@@ -1256,7 +1320,13 @@ impl State {
                 c.clip(*v);
             }
             let radius = if a.toggles() { 12.0 } else { r.w.min(r.h) / 2.0 };
-            c.rounded(*r, radius, None, Some(argb(fg(), 200)));
+            if let Some(t) = contrast() {
+                // Two rings remain visible whatever colors meet at this control's edge.
+                c.rounded(r.inset(1., 1.), radius, None, Some(argb(t.window, 255)));
+                c.rounded(r.inset(3., 3.), radius, None, Some(argb(t.text, 255)));
+            } else {
+                c.rounded(*r, radius, None, Some(argb(fg(), 200)));
+            }
             c.unclip();
         }
     }
@@ -1274,11 +1344,11 @@ impl State {
                 let row = R::new(r.x + 10.0, y, r.w - 20.0, 36.0);
                 let selected = *m == self.module;
                 if selected || self.hot(row) {
-                    c.rounded(row, 10.0, Some(argb(fg(), if selected { 46 } else { 20 })), None);
+                    c.rounded(row, 10.0, Some(choice_fill(selected, argb(fg(), if selected { 46 } else { 20 }))), None);
                 }
-                c.icon(R::new(row.x + 8.0, row.y, 24.0, row.h), m.glyph(), 15.0, fg());
-                c.text(R::new(row.x + 40.0, row.y, row.w - 48.0, row.h), &m.title(), 14.0, false, fg(), Align::Left);
-                self.hit(row, Action::Go(*m));
+                c.icon(R::new(row.x + 8.0, row.y, 24.0, row.h), m.glyph(), 15.0, choice_ink(selected));
+                c.text(R::new(row.x + 40.0, row.y, row.w - 48.0, row.h), &m.title(), 14.0, false, choice_ink(selected), Align::Left);
+                self.hit(row, Action::Go(*m), &m.title(), Kind::Tab(selected, Group::Pages));
                 y += 38.0;
             }
         }
@@ -1317,11 +1387,13 @@ impl State {
         if busy {
             self.spinner(c, cx, cy, 20.0);
         } else {
-            c.text(r, title, 17.0, true, if enabled { fg() } else { dim() }, Align::Center);
+            c.text(r, title, 17.0, true, if enabled { fg() } else { disabled_ink() }, Align::Center);
         }
         if let (Some(a), true) = (action, enabled) {
             self.default_action = Some(a.clone());
-            self.hit(r, a);
+            self.hit(r, a, title, Kind::Button);
+        } else if !title.is_empty() {
+            self.capture(r, None, title, Kind::Button, false);
         }
     }
 
@@ -1334,11 +1406,15 @@ impl State {
 
     /// Secondary glass pill.
     fn pill(&mut self, c: &mut Canvas, x: f32, cy: f32, title: &str, action: Action) -> f32 {
+        self.named_pill(c, (x, cy), title, title, action)
+    }
+
+    fn named_pill(&mut self, c: &mut Canvas, (x, cy): (f32, f32), title: &str, accessible_name: &str, action: Action) -> f32 {
         let w = self.pill_width(c, title);
         let r = R::new(x, cy - 20.0, w, 40.0);
         c.rounded(r, 20.0, Some(argb(fg(), if self.hot(r) { 70 } else { 41 })), Some(argb(fg(), 60)));
         c.text(r, title, 14.0, true, fg(), Align::Center);
-        self.hit(r, action);
+        self.hit(r, action, accessible_name, Kind::Button);
         w
     }
 
@@ -1358,15 +1434,15 @@ impl State {
         let r = R::new(x, cy - 20.0, 40.0, 40.0);
         c.rounded(r, 20.0, Some(argb(fg(), if self.hot(r) { 70 } else { 41 })), Some(argb(fg(), 60)));
         c.icon(r, glyph, 14.0, fg());
-        self.hit(r, action);
+        self.hit(r, action, if glyph == BACK { "Back" } else { "Refresh" }, Kind::Button);
     }
 
     fn checkbox(&self, c: &mut Canvas, x: f32, cy: f32, on: bool, enabled: bool) {
         if !enabled {
-            c.circle(x + 9.0, cy, 9.0, None, Some((argb(fg(), 70), 1.5)));
+            c.circle(x + 9.0, cy, 9.0, None, Some((contrast().map_or(argb(fg(), 70), |t| argb(t.disabled, 255)), 1.5)));
         } else if on {
-            c.circle(x + 9.0, cy, 10.0, Some(argb(fg(), 240)), None);
-            c.icon(R::new(x, cy - 10.0, 18.0, 20.0), CHECK, 11.0, if light() { WHITE } else { 0x1B2A4A });
+            c.circle(x + 9.0, cy, 10.0, Some(choice_fill(true, argb(fg(), 240))), None);
+            c.icon(R::new(x, cy - 10.0, 18.0, 20.0), CHECK, 11.0, contrast().map_or(if light() { WHITE } else { 0x1B2A4A }, |t| t.selection_text));
         } else {
             c.circle(x + 9.0, cy, 9.0, None, Some((argb(fg(), 200), 1.5)));
         }
@@ -1375,20 +1451,20 @@ impl State {
     /// A tick box that can also be partly ticked ("−": only some of what it holds goes).
     fn checkbox_mixed(&self, c: &mut Canvas, x: f32, cy: f32, on: bool, partial: bool) {
         if partial {
-            c.circle(x + 9.0, cy, 10.0, Some(argb(fg(), 240)), None);
-            c.icon(R::new(x, cy - 10.0, 18.0, 20.0), MINUS, 11.0, if light() { WHITE } else { 0x1B2A4A });
+            c.circle(x + 9.0, cy, 10.0, Some(choice_fill(true, argb(fg(), 240))), None);
+            c.icon(R::new(x, cy - 10.0, 18.0, 20.0), MINUS, 11.0, contrast().map_or(if light() { WHITE } else { 0x1B2A4A }, |t| t.selection_text));
         } else {
             self.checkbox(c, x, cy, on, true);
         }
     }
 
     /// The chevron that shows or hides what a row holds.
-    fn chevron(&mut self, c: &mut Canvas, r: R, open: bool, action: Action) {
+    fn chevron(&mut self, c: &mut Canvas, r: R, open: bool, label: &str, action: Action) {
         if self.hot(r) {
             c.rounded(r, 8.0, Some(argb(fg(), 30)), None);
         }
         c.icon(r, if open { OPENED } else { CHEVRON }, 11.0, dim());
-        self.hit(r, action);
+        self.hit(r, action, label, Kind::Disclosure(open));
     }
 
     /// Whether `r` shows in the scroll panel being drawn (rows outside are only measured).
@@ -1412,7 +1488,7 @@ impl State {
             let row = R::new(x, yy, w, 28.0);
             yy += 30.0;
             let on = parent_on && self.parts(m).is_ticked(&path, parent);
-            self.hit(row, act(path));
+            self.hit(row, act(path.clone()), &path, check_kind(on, false));
             if !self.visible(row) {
                 continue;
             }
@@ -1432,7 +1508,7 @@ impl State {
         let done: f64 = ["removed", "skipped", "failed"].iter().filter_map(|k| p[*k].as_f64()).sum();
         let total = p["total"].as_f64().unwrap_or(1.0).max(1.0);
         let bar = R::new(r.x, r.y, r.w, 6.0);
-        c.rounded(bar, 3.0, Some(argb(fg(), 38)), None);
+        c.rounded(bar, 3.0, Some(argb(fg(), 38)), contrast().map(|t| argb(t.text, 255)));
         c.rounded(R::new(bar.x, bar.y, bar.w * (done.min(total) / total) as f32, 6.0), 3.0, Some(argb(fg(), 220)), None);
         let line = R::new(r.x, r.y + 12.0, r.w, 20.0);
         if let Some(current) = p["current"].as_str() {
@@ -1487,7 +1563,7 @@ impl State {
         if height > inner.h {
             let bar_h = (inner.h * inner.h / height).max(30.0);
             let bar_y = inner.y + (inner.h - bar_h) * (scroll / (height - inner.h)).clamp(0.0, 1.0);
-            c.rounded(R::new(r.right() - 7.0, bar_y, 3.0, bar_h), 1.5, Some(argb(fg(), 90)), None);
+            c.rounded(R::new(r.right() - 7.0, bar_y, 3.0, bar_h), 1.5, Some(contrast().map_or(argb(fg(), 90), |t| argb(t.text, 255))), None);
         }
     }
 
@@ -1542,7 +1618,7 @@ impl State {
             c.text(R::new(r.x + 18.0, r.y + 38.0, r.w - 36.0, 36.0), value, 26.0, true, fg(), Align::Left);
             if let Some(f) = fraction {
                 let bar = R::new(r.x + 18.0, r.y + 84.0, r.w - 36.0, 6.0);
-                c.rounded(bar, 3.0, Some(argb(fg(), 38)), None);
+                c.rounded(bar, 3.0, Some(argb(fg(), 38)), contrast().map(|t| argb(t.text, 255)));
                 let grown = ease_out(Self::since(self.dash.shown_at) / 0.9);
                 let (from, to) = if light() { (0xE0A100, 0xF4511E) } else { (0xFFD54F, 0xFF8A65) };
                 c.bar(R::new(bar.x, bar.y, bar.w * (*f as f32 / 100.0).clamp(0.0, 1.0) * grown, 6.0), argb(from, 255), argb(to, 255));
@@ -1657,7 +1733,9 @@ impl State {
         let open = ready && !items.is_empty() && self.junk.expanded.contains(&id);
         let row = R::new(panel.x + 10.0, yy, panel.w - 20.0, 52.0);
         if ready {
-            self.hit(row, Action::JunkToggle(id.clone()));
+            self.hit(row, Action::JunkToggle(id.clone()), rule["title"].as_str().unwrap_or(&id), check_kind(on, partial));
+        } else {
+            self.capture(row, None, rule["title"].as_str().unwrap_or(&id), check_kind(false, false), false);
         }
         if self.visible(row) {
             if (on && ready) || (ready && self.hot(row)) {
@@ -1688,7 +1766,7 @@ impl State {
                 }
             }
             if ready && !items.is_empty() {
-                self.chevron(c, R::new(row.right() - 34.0, row.y + 14.0, 24.0, 24.0), open, Action::JunkExpand(id.clone()));
+                self.chevron(c, R::new(row.right() - 34.0, row.y + 14.0, 24.0, 24.0), open, rule["title"].as_str().unwrap_or(&id), Action::JunkExpand(id.clone()));
             }
         }
         yy += 56.0;
@@ -1701,7 +1779,7 @@ impl State {
             let item_on = on && !self.junk.excluded.contains(&path);
             let item = R::new(x, yy, w, 30.0);
             yy += 32.0;
-            self.hit(item, Action::JunkItem(id.clone(), path.clone()));
+            self.hit(item, Action::JunkItem(id.clone(), path.clone()), &path, check_kind(item_on, item_on && self.junk.parts.is_partial(&path)));
             // only a folder's chevron opens it
             let opened = self.junk.parts.open.contains(&path);
             if self.visible(item) {
@@ -1716,7 +1794,7 @@ impl State {
                 c.text(R::new(item.x + 38.0, item.y, item.w - 200.0, item.h), &format!("{parent}\\{name}"), 12.0, false, fg(), Align::Left);
                 c.text(R::new(item.right() - 150.0, item.y, 110.0, item.h), &bytes(Some(self.junk.parts.bytes(&path, size))), 12.0, false, dim(), Align::Right);
                 if self.junk.parts.can_open(&path) {
-                    self.chevron(c, R::new(item.right() - 32.0, item.y + 3.0, 24.0, 24.0), opened, Action::JunkOpen(path.clone()));
+                    self.chevron(c, R::new(item.right() - 32.0, item.y + 3.0, 24.0, 24.0), opened, &path, Action::JunkOpen(path.clone()));
                 }
             }
             if opened {
@@ -1915,9 +1993,9 @@ impl State {
             }
             let r = R::new(x, y, w, 32.0);
             let on = only == id;
-            c.rounded(r, 16.0, Some(argb(fg(), if on { 56 } else if self.hot(r) { 30 } else { 18 })), Some(argb(fg(), if on { 90 } else { 30 })));
-            c.text(r, &label, 13.0, on, fg(), Align::Center);
-            self.hit(r, Action::PickOnly(m, id));
+            c.rounded(r, 16.0, Some(choice_fill(on, argb(fg(), if on { 56 } else if self.hot(r) { 30 } else { 18 }))), Some(argb(fg(), if on { 90 } else { 30 })));
+            c.text(r, &label, 13.0, on, choice_ink(on), Align::Center);
+            self.hit(r, Action::PickOnly(m, id), &label, Kind::Choice(on, Group::Filter));
             x += w + 8.0;
         }
         (y - area.y) + 46.0
@@ -1963,7 +2041,7 @@ impl State {
                 let row = R::new(panel.x + 10.0, yy, panel.w - 20.0, 44.0);
                 yy += 48.0;
                 if review {
-                    st.hit(row, Action::PickToggle(m, i));
+                    st.hit(row, Action::PickToggle(m, i), &path, check_kind(on, on && st.pick(m).parts.is_partial(&path)));
                 }
                 if st.visible(row) {
                     let parts = &mut st.picks(m).parts;
@@ -1979,7 +2057,7 @@ impl State {
                     c.text(R::new(row.x + 72.0, row.y + 23.0, row.w - 260.0, 18.0), it["detail"].as_str().unwrap_or(""), 12.0, false, dim(), Align::Left);
                     c.text(R::new(row.right() - 176.0, row.y, 136.0, row.h), &bytes(Some(size)), 14.0, false, fg(), Align::Right);
                     if review && is_dir {
-                        st.chevron(c, R::new(row.right() - 34.0, row.y + 10.0, 24.0, 24.0), opened, Action::PickOpen(m, i));
+                        st.chevron(c, R::new(row.right() - 34.0, row.y + 10.0, 24.0, 24.0), opened, &path, Action::PickOpen(m, i));
                     }
                 }
                 if opened {
@@ -2039,7 +2117,7 @@ impl State {
                 let size = st.app_size(i);
                 c.text(R::new(row.right() - 150.0, row.y, 136.0, row.h), &if size > 0 { bytes(Some(size as f64)) } else { "…".into() }, 14.0, false, fg(), Align::Right);
                 // registered even when scrolled out: the keyboard moves along every row
-                st.hit(row, Action::AppToggle(key));
+                st.hit(row, Action::AppToggle(key), app["name"].as_str().unwrap_or("?"), check_kind(on, false));
                 yy += 52.0;
             }
             yy - start
@@ -2081,7 +2159,7 @@ impl State {
                 }
                 c.text(R::new(r.x + 12.0, r.y + 82.0, r.w - 24.0, 24.0), title, 15.0, true, fg(), Align::Center);
                 c.text(R::new(r.x + 12.0, r.y + 108.0, r.w - 24.0, 40.0), text, 12.0, false, dim(), Align::Center);
-                self.hit(r, Action::SpaceOpen(path));
+                self.hit(r, Action::SpaceOpen(path), title, Kind::Button);
             }
             return;
         }
@@ -2127,7 +2205,7 @@ impl State {
                 }
                 if toggles && let Some(action) = row_action(&listing, SpaceControl { row: i, visit: false }) {
                     st.checkbox(c, row.x + 10.0, row.y + 23.0, on, true);
-                    st.hit(R::new(row.x, row.y, 34.0, row.h), action);
+                    st.hit(R::new(row.x, row.y, 34.0, row.h), action, &e.path, check_kind(on, false));
                 }
                 c.icon(R::new(row.x + 36.0, row.y, 26.0, row.h), if e.dir { FOLDER } else { FILE }, 17.0, fg());
                 c.text(R::new(row.x + 68.0, row.y + 4.0, row.w - 190.0, 20.0), &e.name, 14.0, true, fg(), Align::Left);
@@ -2139,7 +2217,7 @@ impl State {
                     c.icon(R::new(row.right() - 30.0, row.y, 24.0, row.h), CHEVRON, 11.0, dim());
                 }
                 if let Some(action) = row_action(&listing, SpaceControl { row: i, visit: true }) {
-                    st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), action);
+                    st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), action, &e.path, Kind::Button);
                 }
             }
             height
@@ -2217,7 +2295,7 @@ impl State {
             if let Some(e) = entry
                 && e.dir
             {
-                self.hit(hit, Action::SpaceOpen(Some(e.path.clone())));
+                self.hit(hit, Action::SpaceOpen(Some(e.path.clone())), &e.path, Kind::Button);
             }
         }
     }
@@ -2272,7 +2350,9 @@ impl State {
                 } else if it["enabled"] == false {
                     c.text(right, "Off", 12.0, false, dim(), Align::Right);
                 } else {
-                    st.pill_right(c, right.right(), row.y + 26.0, "Turn Off", Action::StartupOff(i));
+                    let w = st.pill_width(c, "Turn Off");
+                    let label = format!("{}: {name} ({program})", crate::i18n::tr("Turn Off"));
+                    st.named_pill(c, (right.right() - w, row.y + 26.0), "Turn Off", &label, Action::StartupOff(i));
                 }
             }
             yy - start
@@ -2370,7 +2450,7 @@ impl State {
         let on = self.devtools.selected.contains(&id);
         let row = R::new(panel.x + 10.0, yy, panel.w - 20.0, 52.0);
         if !self.devtools.cleaning {
-            self.hit(row, Action::DevToggle(id.clone()));
+            self.hit(row, Action::DevToggle(id.clone()), it["title"].as_str().unwrap_or(&id), check_kind(on, false));
         }
         if self.visible(row) {
             if on || self.hot(row) {
@@ -2443,9 +2523,9 @@ impl State {
             let w = c.measure(&mut self.fonts, label, 14.0, true) + 36.0;
             let r = R::new(tx, y - 6.0, w, 34.0);
             let hot = !on && self.hot(r);
-            c.rounded(r, 17.0, Some(argb(fg(), if on { 60 } else if hot { 36 } else { 14 })), Some(argb(fg(), 50)));
-            c.text(r, label, 14.0, on, fg(), Align::Center);
-            self.hit(r, Action::SettingsTab(i as u8));
+            c.rounded(r, 17.0, Some(choice_fill(on, argb(fg(), if on { 60 } else if hot { 36 } else { 14 }))), Some(argb(fg(), 50)));
+            c.text(r, label, 14.0, on, choice_ink(on), Align::Center);
+            self.hit(r, Action::SettingsTab(i as u8), label, Kind::Tab(on, Group::Settings));
             tx += w + 8.0;
         }
         let body = R::new(x, y + 44.0, page.w - 36.0, page.bottom() - y - 44.0 - 18.0);
@@ -2458,16 +2538,18 @@ impl State {
     }
 
     /// A row of choices; only the ones not chosen act, and only while `enabled`.
-    fn chips(&mut self, c: &mut Canvas, x: f32, y: f32, items: Vec<(String, bool, Action)>, enabled: bool) {
+    fn chips(&mut self, c: &mut Canvas, x: f32, y: f32, items: Vec<(String, bool, Action)>, enabled: bool, group: Group) {
         let mut cx = x;
         for (label, on, action) in items {
             let w = c.measure(&mut self.fonts, &label, 13.0, true) + 32.0;
             let r = R::new(cx, y, w.max(72.0), 32.0);
             let hot = enabled && !on && self.hot(r);
-            c.rounded(r, 16.0, Some(argb(fg(), if on { 60 } else if hot { 36 } else { 14 })), Some(argb(fg(), 50)));
-            c.text(r, &label, 13.0, on, if enabled { fg() } else { dim() }, Align::Center);
+            c.rounded(r, 16.0, Some(choice_fill(on, argb(fg(), if on { 60 } else if hot { 36 } else { 14 }))), Some(argb(fg(), 50)));
+            c.text(r, &label, 13.0, on, if enabled || (on && contrast().is_some()) { choice_ink(on) } else { disabled_ink() }, Align::Center);
             if enabled && !on {
-                self.hit(r, action);
+                self.hit(r, action, &label, Kind::Choice(on, group));
+            } else {
+                self.capture(r, None, &label, Kind::Choice(on, group), enabled);
             }
             cx += r.w + 8.0;
         }
@@ -2487,7 +2569,7 @@ impl State {
             ("English".to_string(), choice == 1, Action::Language(1)),
             ("Tiếng Việt".to_string(), choice == 2, Action::Language(2)),
         ];
-        self.chips(c, lang.x + 20.0, lang.y + 40.0, items, true);
+        self.chips(c, lang.x + 20.0, lang.y + 40.0, items, true, Group::Language);
         let body = R::new(body.x, body.y + 98.0, body.w, body.h - 98.0);
         let panel = R::new(body.x, body.y, body.w, 214.0);
         c.glass(panel, 20.0);
@@ -2526,10 +2608,10 @@ impl State {
         Self::section_title(c, panel, "Large & Old Files");
         c.text(R::new(panel.x + 20.0, panel.y + 40.0, 130.0, 32.0), "At least", 14.0, false, fg(), Align::Left);
         let sizes = LARGE_CHOICES.iter().map(|&m| (if m < 1000 { format!("{m} MB") } else { format!("{} GB", m / 1000) }, m == self.large_mib, Action::LargeMiB(m))).collect();
-        self.chips(c, panel.x + 150.0, panel.y + 40.0, sizes, true);
+        self.chips(c, panel.x + 150.0, panel.y + 40.0, sizes, true, Group::FileSize);
         c.text(R::new(panel.x + 20.0, panel.y + 82.0, 130.0, 32.0), "Not opened for", 14.0, false, fg(), Align::Left);
         let days = IDLE_CHOICES.iter().map(|&d| (format!("{d} days"), d == self.idle_days, Action::IdleDays(d))).collect();
-        self.chips(c, panel.x + 150.0, panel.y + 82.0, days, true);
+        self.chips(c, panel.x + 150.0, panel.y + 82.0, days, true, Group::IdleDays);
 
         let panel = R::new(body.x, panel.bottom() + 14.0, body.w, (body.bottom() - panel.bottom() - 14.0).max(150.0));
         let scroll = self.settings_scroll;
@@ -2582,7 +2664,7 @@ impl State {
             c.circle(x_btn.x + 14.0, x_btn.y + 14.0, 13.0, Some(argb(fg(), 30)), None);
         }
         c.icon(x_btn, '\u{E711}', 11.0, dim());
-        self.hit(x_btn, remove);
+        self.hit(x_btn, remove, &format!("{}: {path}", crate::i18n::tr("Remove")), Kind::Button);
         yy + 36.0
     }
 
@@ -2601,7 +2683,7 @@ impl State {
         self.switch_row(c, R::new(panel.x + 60.0, panel.y + 38.0, panel.w - 70.0, 36.0), "Clean automatically", self.auto_clean, Action::AutoCleanToggle);
         c.text(R::new(panel.x + 20.0, panel.y + 80.0, 130.0, 32.0), "How often", 14.0, false, if self.auto_clean { fg() } else { dim() }, Align::Left);
         let items = vec![("Weekly".to_string(), !self.auto_monthly, Action::AutoPeriodToggle), ("Monthly".to_string(), self.auto_monthly, Action::AutoPeriodToggle)];
-        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.auto_clean);
+        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.auto_clean, Group::Schedule);
         c.para(
             R::new(panel.x + 20.0, panel.y + 120.0, panel.w - 40.0, 36.0),
             "Runs System Junk while OpenCleaner is open (checked at start and every hour), removing only the items selected by default. The Recycle Bin and browser privacy items are never touched.",
@@ -2617,11 +2699,11 @@ impl State {
         self.switch_row(c, R::new(panel.x + 10.0, panel.y + 38.0, panel.w - 20.0, 36.0), &label, self.alert_disk, Action::AlertDiskToggle);
         c.text(R::new(panel.x + 20.0, panel.y + 80.0, 130.0, 32.0), "Below", 14.0, false, if self.alert_disk { fg() } else { dim() }, Align::Left);
         let items = auto::DISK_CHOICES.iter().map(|&n| (format!("{n} GB"), n == self.alert_disk_gb, Action::AlertDiskGb(n))).collect();
-        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.alert_disk);
+        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.alert_disk, Group::DiskLimit);
         self.switch_row(c, R::new(panel.x + 10.0, panel.y + 120.0, panel.w - 20.0, 36.0), "Watch the Recycle Bin and Downloads", self.alert_watch, Action::AlertWatchToggle);
         c.text(R::new(panel.x + 20.0, panel.y + 162.0, 130.0, 32.0), "Larger than", 14.0, false, if self.alert_watch { fg() } else { dim() }, Align::Left);
         let items = auto::WATCH_CHOICES.iter().map(|&n| (format!("{n} GB"), n == self.alert_watch_gb, Action::AlertWatchGb(n))).collect();
-        self.chips(c, panel.x + 150.0, panel.y + 162.0, items, self.alert_watch);
+        self.chips(c, panel.x + 150.0, panel.y + 162.0, items, self.alert_watch, Group::WatchLimit);
         c.para(
             R::new(panel.x + 20.0, panel.y + 204.0, panel.w - 40.0, 28.0),
             "Checked while OpenCleaner is open (at start and every hour). Each alert shows at most once a day.",
@@ -2648,7 +2730,7 @@ impl State {
         self.switch_row(c, R::new(panel.x + 10.0, panel.y + 38.0, panel.w - 20.0, 36.0), "Refresh automatically", self.auto_refresh, Action::AutoRefreshToggle);
         c.text(R::new(panel.x + 20.0, panel.y + 80.0, 130.0, 32.0), "Every", 14.0, false, if self.auto_refresh { fg() } else { dim() }, Align::Left);
         let items = REFRESH_CHOICES.iter().map(|&n| (format!("{n} seconds"), n == self.refresh_every, Action::RefreshEvery(n))).collect();
-        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.auto_refresh);
+        self.chips(c, panel.x + 150.0, panel.y + 80.0, items, self.auto_refresh, Group::Interval);
         c.para(
             R::new(panel.x + 20.0, panel.y + 122.0, panel.w - 40.0, 44.0),
             "On: live numbers while the dashboard is on screen (paused on other pages and when minimized). Cost: the app keeps working the whole time, which uses CPU and battery and adds a little load to what it measures.",
@@ -2664,10 +2746,10 @@ impl State {
         }
         c.text(R::new(row.x + 10.0, row.y, row.w - 100.0, row.h), label, 15.0, true, fg(), Align::Left);
         let track = R::new(row.right() - 58.0, row.y + 7.0, 44.0, 22.0);
-        c.rounded(track, 11.0, Some(if on { argb(mint(), 255) } else { argb(fg(), 50) }), None);
+        c.rounded(track, 11.0, Some(choice_fill(on, if on { argb(mint(), 255) } else { argb(fg(), 50) })), contrast().map(|t| argb(t.text, 255)));
         let knob_x = if on { track.right() - 11.0 } else { track.x + 11.0 };
-        c.circle(knob_x, track.y + 11.0, 8.0, Some(argb(WHITE, 255)), None);
-        self.hit(row, action);
+        c.circle(knob_x, track.y + 11.0, 8.0, Some(contrast().map_or(argb(WHITE, 255), |t| argb(t.ink(on), 255))), None);
+        self.hit(row, action, label, check_kind(on, false));
     }
 }
 
