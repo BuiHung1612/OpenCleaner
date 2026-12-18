@@ -373,10 +373,15 @@ fn counts(name: &str, which: &str) -> bool {
 }
 
 /// Older versions in `VERSIONED` folders; `place` is the newer version that stays.
-fn old_versions(home: &Path) -> Vec<Pick> {
+fn old_versions(home: &Path, policy: &crate::guard::ScanExclusions) -> Vec<Pick> {
     let mut out = Vec::new();
     for (folder, tool, which, ticked) in VERSIONED {
         let dir = home.join(folder);
+        // Version discovery reads tool defaults elsewhere in the same tool tree.
+        // Skip the whole tool if it contains an excluded path; never infer a removable
+        // version from an incomplete set of installed versions or aliases.
+        let top = home.join(folder.split('/').next().unwrap_or(folder));
+        if policy.overlaps_tree(&top) { continue; }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let keep = defaults(home, folder);
         if keep.iter().any(|k| k == KEEP_ALL) {
@@ -432,12 +437,15 @@ const RECENT_DAYS: i64 = 30;
 const LEFTOVER_DAYS: i64 = 90;
 
 pub fn home_items(ctx: &Context, cancel: &AtomicBool) -> Vec<Pick> {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
+    if policy.blocks_root(&ctx.home) { return Vec::new(); }
     let Ok(entries) = std::fs::read_dir(&ctx.home) else {
         return Vec::new();
     };
     let mut out: Vec<Pick> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') || policy.overlaps_tree(&entry.path()) { continue; }
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
@@ -454,14 +462,14 @@ pub fn home_items(ctx: &Context, cancel: &AtomicBool) -> Vec<Pick> {
         out.push(pick);
     }
     let first_inner = out.len();
-    out.extend(old_versions(&ctx.home));
+    out.extend(old_versions(&ctx.home, &policy));
     // sizes and the last change anywhere inside, in two parallel walks
     let paths: Vec<PathBuf> = out.iter().map(|p| p.path.clone()).collect();
     let (sizes, newest) = std::thread::scope(|s| {
         let newest = s.spawn(|| last_changes(&paths, cancel));
         (size::freed_many(&paths, cancel, &mut |_| {}), newest.join().expect("last changes"))
     });
-    let installed = Installed::read(ctx);
+    let installed = Installed::read(ctx, &policy);
     let mut backups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, pick) in out.iter_mut().enumerate() {
         pick.bytes = sizes.get(i).copied().unwrap_or(0);
@@ -618,7 +626,7 @@ struct Installed {
 }
 
 impl Installed {
-    fn read(ctx: &Context) -> Installed {
+    fn read(ctx: &Context, policy: &crate::guard::ScanExclusions) -> Installed {
         let running = crate::procs::Running::snapshot();
         // by name and by bundle file name (Visual Studio Code calls itself "Code")
         let apps = crate::apps::list(ctx, &running)
@@ -654,9 +662,11 @@ impl Installed {
             dirs.push(appdata.join("npm"));
         }
         // node from nvm
-        if let Ok(versions) = std::fs::read_dir(ctx.home.join(".nvm/versions/node")) {
+        let versions_dir = ctx.home.join(".nvm/versions/node");
+        if !policy.overlaps_tree(&versions_dir) && let Ok(versions) = std::fs::read_dir(versions_dir) {
             dirs.extend(versions.flatten().map(|v| v.path().join("bin")));
         }
+        dirs.retain(|d| !policy.overlaps_tree(d));
         Installed { apps, dirs }
     }
 
@@ -738,7 +748,7 @@ mod tests {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         std::fs::write(home.join(".rbenv/version"), "3.1.0\n").unwrap();
-        let old: Vec<String> = old_versions(&home).iter().map(|p| p.name.clone()).collect();
+        let old: Vec<String> = old_versions(&home, &crate::guard::ScanExclusions::default()).iter().map(|p| p.name.clone()).collect();
         // 8.9-all is the only "all"; 3.1.0 is the default; modules-2 is not a version
         assert_eq!(old.len(), 2, "{old:?}");
         assert!(old.contains(&"gradle-8.9-bin".to_string()) && old.contains(&"3.2.0".to_string()));

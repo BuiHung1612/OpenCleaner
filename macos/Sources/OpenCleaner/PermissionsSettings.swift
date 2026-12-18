@@ -4,7 +4,6 @@ import UserNotifications
 /// Settings › Permissions: what OpenCleaner may need from macOS, whether it has it, and a
 /// button straight to the right pane of System Settings.
 struct PermissionsSettings: View {
-    @State private var fullDisk: Bool?
     @State private var notifications: Bool?
 
     var body: some View {
@@ -12,11 +11,11 @@ struct PermissionsSettings: View {
             Section {
                 row(icon: "externaldrive.badge.checkmark",
                     title: String(localized: "Full Disk Access"),
-                    why: String(localized: "Measure and empty the Trash, clean Mail attachments and read which apps have privacy permissions."),
-                    granted: fullDisk,
+                    why: String(localized: "Access protected data such as Mail and Trash. File ownership, macOS protections, and volume permissions still apply."),
+                    granted: nil,
                     pane: "com.apple.preference.security?Privacy_AllFiles",
-                    // macOS applies Full Disk Access to an app when it starts
-                    reopen: fullDisk == false)
+                    reopen: true,
+                    checkInSettings: true)
                 row(icon: "app.badge.checkmark",
                     title: String(localized: "App Management"),
                     why: String(localized: "Uninstall apps and slim them. macOS asks the first time; allow it here if you declined."),
@@ -28,7 +27,7 @@ struct PermissionsSettings: View {
                     granted: notifications,
                     pane: "com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")
             } footer: {
-                Note("Not in the list? Click + under the list and choose OpenCleaner in Applications. After you change a permission, come back here: the status updates. Full Disk Access takes effect once OpenCleaner is reopened.")
+                Note("Not in the list? Click + under the list and choose OpenCleaner in Applications. After granting Full Disk Access to the copy of OpenCleaner you use, quit and reopen it.")
             }
         }
         .formStyle(.grouped)
@@ -40,13 +39,18 @@ struct PermissionsSettings: View {
         }
     }
 
-    private func row(icon: String, title: String, why: String, granted: Bool?, pane: String, reopen: Bool = false) -> some View {
+    private func row(icon: String, title: String, why: String, granted: Bool?, pane: String, reopen: Bool = false, checkInSettings: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon).font(.title2).foregroundStyle(.secondary).frame(width: 28)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(verbatim: title).fontWeight(.medium)
-                    status(granted)
+                    if checkInSettings {
+                        Label(String(localized: "Verify in System Settings"), systemImage: "questionmark.circle")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        status(granted)
+                    }
                 }
                 Text(verbatim: why).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -74,7 +78,6 @@ struct PermissionsSettings: View {
     }
 
     private func refresh() async {
-        fullDisk = Self.hasFullDiskAccess()
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         notifications = switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral: true
@@ -83,19 +86,53 @@ struct PermissionsSettings: View {
         }
     }
 
-    /// Full Disk Access is on when a folder macOS protects can be listed. The user TCC
-    /// database used to serve as the probe, but newer macOS no longer has that file.
-    static func hasFullDiskAccess() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let probes = ["Library/Safari", "Library/Mail", "Library/Messages", "Library/Suggestions",
-                      "Library/Cookies", "Library/HomeKit"].map { home.appendingPathComponent($0) }
-            + [URL(fileURLWithPath: "/Library/Application Support/com.apple.TCC")]
-        if probes.contains(where: { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) != nil }) {
-            return true
+}
+
+/// A scoped Settings suggestion from the failed operation, not a claimed TCC grant.
+enum MacPermissionArea: String, CaseIterable, Identifiable {
+    case filesAndFolders = "files_and_folders"
+    case fullDiskAccess = "full_disk_access"
+    case appManagement = "app_management"
+
+    var id: String { rawValue }
+
+    init?(_ hint: JSON) {
+        guard let area = hint.area.string else { return nil }
+        self.init(rawValue: area)
+    }
+
+    static func list(_ hints: JSON) -> [Self] {
+        let areas = Set(hints.array.compactMap(Self.init))
+        return allCases.filter(areas.contains)
+    }
+
+    var title: String {
+        switch self {
+        case .filesAndFolders: String(localized: "Check Files & Folders")
+        case .fullDiskAccess: String(localized: "Check Full Disk Access")
+        case .appManagement: String(localized: "Check App Management")
         }
-        let tcc = home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
-        guard let handle = try? FileHandle(forReadingFrom: tcc) else { return false }
-        try? handle.close()
-        return true
+    }
+
+    var pane: String {
+        switch self {
+        case .filesAndFolders: "Privacy_FilesAndFolders"
+        case .fullDiskAccess: "Privacy_AllFiles"
+        case .appManagement: "Privacy_AppBundles"
+        }
+    }
+}
+
+struct MacPermissionButton: View {
+    let area: MacPermissionArea
+
+    var body: some View {
+        Button(area.title) {
+            // macOS, not OpenCleaner, presents and applies the authorization.
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(area.pane)") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        .buttonStyle(.pill)
     }
 }

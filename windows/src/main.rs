@@ -5,6 +5,9 @@
 
 mod github;
 mod i18n;
+#[cfg(any(windows, test))]
+#[path = "ui/space_rows.rs"]
+mod space_rows;
 #[cfg(windows)]
 mod ui;
 

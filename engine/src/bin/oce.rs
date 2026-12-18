@@ -173,11 +173,16 @@ fn size_cmd(args: &[String]) -> ExitCode {
             _ => paths.push(PathBuf::from(a)),
         }
     }
+    let policy = match oc_engine::context::Context::from_env()
+        .and_then(|ctx| oc_engine::guard::ScanExclusions::load(&ctx)) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("oce: {e}"); return ExitCode::FAILURE; }
+    };
     let links = size::Links::default();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut status = ExitCode::SUCCESS;
     for path in paths {
-        match size::measure_with(&path, &opts, &links, &cancel) {
+        match size::measure_filtered(&path, &opts, &links, &cancel, &policy) {
             Ok(r) => {
                 if json {
                     println!("{}", serde_json::json!({"path": path, "report": r}));

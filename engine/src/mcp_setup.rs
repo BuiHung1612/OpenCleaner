@@ -50,9 +50,7 @@ fn edit(text: Option<&str>, entry: &Value, remove: bool) -> Result<Option<String
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    crate::context::Context::home_from_env().ok()
 }
 
 /// An executable called `name` on PATH.
@@ -121,6 +119,10 @@ fn run(bin: &Path, args: &[&str]) -> Result<(), String> {
 /// Sets up (or, with `remove`, takes out) the server in every agent found. With `dry` it
 /// only says what it would do. Returns how many agents it could not handle.
 pub fn setup(remove: bool, dry: bool) -> usize {
+    let Some(home) = home() else {
+        eprintln!("cannot register agents: user home directory is unavailable");
+        return 1;
+    };
     let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
         Ok(p) => p,
         Err(e) => {
@@ -185,7 +187,7 @@ pub fn setup(remove: bool, dry: bool) -> usize {
         }
     }
     // agents with a JSON file
-    for (agent, file, folder) in home().iter().flat_map(|h| json_agents(h)) {
+    for (agent, file, folder) in json_agents(&home) {
         if !folder.is_dir() {
             continue;
         }

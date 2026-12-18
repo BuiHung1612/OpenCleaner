@@ -160,14 +160,22 @@ pub fn store(command: &str, picks: Vec<Pick>, ctx: &Context) -> PickList {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Outcome {
     pub removed: u64,
+    /// Estimated space released by permanent deletion, never bytes moved to the Trash.
     pub bytes: u64,
+    #[serde(flatten)]
+    pub retained: ledger::Retained,
     pub skipped: u64,
     pub failed: u64,
     pub first_failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_failure_permission: Option<crate::trash::PermissionHint>,
     /// Per item acted on (a ticked part counts as one), in request order: "removed",
     /// "skipped: why" or "failed: why".
     pub results: Vec<String>,
     pub cancelled: bool,
+    /// Only emitted once, in the final result (never in progress snapshots).
+    #[serde(skip)]
+    pub undo: Vec<ledger::UndoItem>,
     /// The item being worked on now (progress events only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<PathBuf>,
@@ -261,25 +269,29 @@ pub fn execute(
             Some(why) => Err(Failure::Skipped(why.clone())),
             None => act(pick, &running, ctx),
         };
-        // what it freed: measured for Slim (only part of the Intel code may go), else the listing's size
-        let freed = match &result {
-            Ok(done) => done.freed.unwrap_or(pick.bytes),
-            Err(_) => 0,
-        };
+        let mut freed = 0;
+        let mut held = ledger::Retained::default();
         let (word, reason) = match &result {
-            Ok(_) => {
+            Ok(done) => {
+                (freed, held) = accounting(pick.action, pick.bytes, done.slimmed);
                 out.removed += 1;
-                out.bytes += freed;
+                out.bytes = out.bytes.saturating_add(freed);
+                out.retained.add(held);
                 ("removed", None)
             }
             Err(Failure::Skipped(why)) => {
                 out.skipped += 1;
                 ("skipped", Some(why.clone()))
             }
-            Err(Failure::Failed(why)) => {
+            Err(Failure::Failed(why, error)) => {
                 out.failed += 1;
-                out.first_failure
-                    .get_or_insert_with(|| format!("{}: {why}", pick.path.display()));
+                if out.first_failure.is_none() {
+                    out.first_failure = Some(format!("{}: {why}", pick.path.display()));
+                    // A slim failure might concern its backup/temporary destination.
+                    if pick.action != Action::Slim {
+                        out.first_failure_permission = trash::permission_hint(&pick.path, &ctx.home, error);
+                    }
+                }
                 ("failed", Some(why.clone()))
             }
         };
@@ -288,41 +300,70 @@ pub fn execute(
             None => word.into(),
         });
         let trashed = result.ok().and_then(|done| done.trashed);
-        ledger.write(&Line::Item {
-            session,
-            rule: command.clone(),
-            path: pick.path.clone(),
-            bytes: freed,
-            result: word.into(),
-            reason,
-            stamp: trashed.as_deref().and_then(guard::stamp),
-            trashed,
-        });
+        let line = Line::Item {
+                session,
+                rule: command.clone(),
+                path: pick.path.clone(),
+                bytes: freed,
+                result: word.into(),
+                reason,
+                stamp: trashed.as_deref().and_then(guard::stamp),
+                trashed,
+        };
+        if pick.action == Action::Trash {
+            if let Some(receipt) = ledger.write_with_undo(&line, held) {
+                out.undo.push(receipt);
+            }
+        } else {
+            // Slim keeps a backup, but the destination still holds the slimmed app:
+            // normal Put Back never overwrites it.
+            ledger.write_accounted(&line, held);
+        }
     }
     out.current = None;
-    ledger.write(&Line::Session {
-        id: session,
-        command,
-        started: session,
-        finished: ledger::now(),
-        items: out.removed,
-        bytes: out.bytes,
-        failed: out.failed,
-    });
+    ledger.write_accounted(
+        &Line::Session {
+            id: session,
+            command,
+            started: session,
+            finished: ledger::now(),
+            items: out.removed,
+            bytes: out.bytes,
+            failed: out.failed,
+        },
+        out.retained,
+    );
     Ok(out)
 }
 
 enum Failure {
     Skipped(String),
-    Failed(String),
+    Failed(String, std::io::Error),
 }
 
 /// What acting on one pick did.
 struct Done {
     /// where the item went in the Trash (when it went there and the system said)
     trashed: Option<PathBuf>,
-    /// bytes freed, when measured rather than the listing's estimate
-    freed: Option<u64>,
+    /// Intel code removed from the installed app; its original is retained.
+    slimmed: u64,
+}
+
+/// Independent of whether the OS returns a Trash URL (Windows does not).
+fn accounting(action: Action, listed: u64, slimmed: u64) -> (u64, ledger::Retained) {
+    let mut held = ledger::Retained::default();
+    let freed = match action {
+        Action::Delete => listed,
+        Action::Trash => {
+            held.trashed_bytes = listed;
+            0
+        }
+        Action::Slim => {
+            held.slimmed_bytes = slimmed;
+            0
+        }
+    };
+    (freed, held)
 }
 
 fn act(pick: &Pick, running: &Running, ctx: &Context) -> Result<Done, Failure> {
@@ -344,17 +385,20 @@ fn act(pick: &Pick, running: &Running, ctx: &Context) -> Result<Done, Failure> {
     }
     let done = |trashed| Done {
         trashed,
-        freed: None,
+        slimmed: 0,
     };
     let result = match pick.action {
         Action::Trash => trash::move_to_trash(&pick.path).map(done),
         Action::Delete => remove(&pick.path, id.kind).map(|()| done(None)),
-        Action::Slim => slim(&pick.path).map(|(freed, trashed)| Done {
-            trashed,
-            freed: Some(freed),
-        }),
+        Action::Slim => slim(&pick.path).map(|(slimmed, trashed)| Done { trashed, slimmed }),
     };
-    result.map_err(|e| Failure::Failed(e.to_string()))
+    result.map_err(|e| {
+        let message = match pick.action {
+            Action::Delete => trash::removal_error(&pick.path, &e),
+            _ => e.to_string(),
+        };
+        Failure::Failed(message, e)
+    })
 }
 
 /// Still the object that was listed (and, for the user's files, the same length and mtime).
@@ -378,4 +422,24 @@ fn slim(path: &Path) -> std::io::Result<(u64, Option<PathBuf>)> {
 #[cfg(not(target_os = "macos"))]
 fn slim(_path: &Path) -> std::io::Result<(u64, Option<PathBuf>)> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    #[test]
+    fn only_permanent_removal_counts_as_reclaimed() {
+        let (freed, held) = accounting(Action::Trash, 1000, 0);
+        assert_eq!(
+            (freed, held.trashed_bytes, held.slimmed_bytes),
+            (0, 1000, 0)
+        );
+        let (freed, held) = accounting(Action::Slim, 500, 300);
+        assert_eq!((freed, held.trashed_bytes, held.slimmed_bytes), (0, 0, 300));
+        assert_eq!(
+            accounting(Action::Delete, 1000, 0),
+            (1000, Default::default())
+        );
+    }
 }

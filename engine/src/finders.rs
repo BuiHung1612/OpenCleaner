@@ -27,21 +27,23 @@ fn age_days(mtime: i64) -> u64 {
 /// Installer files (.dmg, .pkg, .iso…) in Downloads and on the Desktop, two levels deep.
 /// The ones older than a week start selected.
 pub fn installers(ctx: &Context) -> Vec<Pick> {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
     let mut out = Vec::new();
     for folder in ["Downloads", "Desktop"] {
         let root = ctx.user_folder(folder);
-        collect_installers(&root, &root, 0, folder, &mut out);
+        collect_installers(&root, &root, 0, folder, &mut out, &policy);
     }
     #[cfg(target_os = "macos")]
-    macos_installers(&mut out);
+    macos_installers(&mut out, &policy);
     out.sort_by_key(|p| std::cmp::Reverse(p.bytes));
     out
 }
 
 /// "Install macOS ….app" left in /Applications after an upgrade (12 GB or more each).
 #[cfg(target_os = "macos")]
-fn macos_installers(out: &mut Vec<Pick>) {
+fn macos_installers(out: &mut Vec<Pick>, policy: &crate::guard::ScanExclusions) {
     let apps = Path::new("/Applications");
+    if policy.blocks_root(apps) { return; }
     let Ok(entries) = std::fs::read_dir(apps) else {
         return;
     };
@@ -51,6 +53,7 @@ fn macos_installers(out: &mut Vec<Pick>) {
             continue;
         }
         let path = entry.path();
+        if policy.overlaps_tree(&path) { continue; }
         let mut pick = Pick::new(
             path.clone(),
             apps.to_path_buf(),
@@ -65,9 +68,12 @@ fn macos_installers(out: &mut Vec<Pick>) {
     }
 }
 
-fn collect_installers(root: &Path, dir: &Path, depth: u32, group: &str, out: &mut Vec<Pick>) {
+fn collect_installers(root: &Path, dir: &Path, depth: u32, group: &str, out: &mut Vec<Pick>, policy: &crate::guard::ScanExclusions) {
+    if policy.blocks_root(dir) { return; }
     let mut subdirs = Vec::new();
+    let blocked = policy.entry_filter(dir);
     let _ = fs::read_dir(dir, Detail::Freed, &mut |e: &Entry| {
+        if blocked(e) { return; }
         let path = dir.join(&e.name);
         match e.kind {
             Kind::Dir if depth < 1 && !e.name.to_string_lossy().ends_with(".app") => {
@@ -96,7 +102,7 @@ fn collect_installers(root: &Path, dir: &Path, depth: u32, group: &str, out: &mu
         }
     });
     for sub in subdirs {
-        collect_installers(root, &sub, depth + 1, group, out);
+        collect_installers(root, &sub, depth + 1, group, out, policy);
     }
 }
 
@@ -132,6 +138,7 @@ const PROJECT_FOLDERS: &[&str] = &["Documents", "Desktop"];
 /// that makes it rebuildable next to it; folders holding git-tracked files are left out;
 /// projects touched in the last week are listed but not preselected.
 pub fn projects(ctx: &Context, extra_roots: &[PathBuf], cancel: &AtomicBool) -> Vec<Pick> {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
     let mut seen = HashSet::new();
     let mut roots = Vec::new();
     // Windows: the whole profile, OneDrive included (projects end up anywhere in it; AppData
@@ -146,7 +153,7 @@ pub fn projects(ctx: &Context, extra_roots: &[PathBuf], cancel: &AtomicBool) -> 
             .collect()
     };
     for r in usual.into_iter().chain(extra_roots.iter().cloned()) {
-        if let Ok(e) = fs::stat(&r, Detail::Basic)
+        if !policy.blocks_root(&r) && let Ok(e) = fs::stat(&r, Detail::Basic)
             && e.kind == Kind::Dir
             && seen.insert((e.dev, e.ino))
         {
@@ -154,6 +161,7 @@ pub fn projects(ctx: &Context, extra_roots: &[PathBuf], cancel: &AtomicBool) -> 
         }
     }
     let finder = ArtifactFinder {
+        policy: &policy,
         found: Mutex::new(Vec::new()),
         roots: roots.clone(),
     };
@@ -217,12 +225,15 @@ pub fn projects(ctx: &Context, extra_roots: &[PathBuf], cancel: &AtomicBool) -> 
 /// (artifact, project folder, what it is, search root)
 type Found = (PathBuf, PathBuf, &'static str, PathBuf);
 
-struct ArtifactFinder {
+struct ArtifactFinder<'a> {
+    policy: &'a crate::guard::ScanExclusions,
     found: Mutex<Vec<Found>>,
     roots: Vec<PathBuf>,
 }
 
-impl Visitor for ArtifactFinder {
+impl Visitor for ArtifactFinder<'_> {
+    fn policy(&self) -> Option<&crate::guard::ScanExclusions> { Some(self.policy) }
+
     fn entry(&self, dir: &Path, tag: u32, e: &Entry) -> Option<u32> {
         if e.kind != Kind::Dir || e.mount_point {
             return None;
@@ -235,7 +246,8 @@ impl Visitor for ArtifactFinder {
         let name = e.name.to_string_lossy();
         // a folder with its own .git (dir or file) is a repository someone cloned there,
         // not build output: never listed, looked into like any folder
-        if let Some(kind) = artifact_kind(&name, dir)
+        if let Some(kind) = artifact_kind(&name, dir, self.policy)
+            && !self.policy.overlaps_tree(&dir.join(&e.name))
             && std::fs::symlink_metadata(dir.join(&e.name).join(".git")).is_err()
         {
             self.found.lock().unwrap().push((
@@ -263,8 +275,8 @@ impl Visitor for ArtifactFinder {
 
 /// What a build folder named `name` in `project` is, if the project file that makes it
 /// rebuildable is there.
-fn artifact_kind(name: &str, project: &Path) -> Option<&'static str> {
-    let has = |f: &str| project.join(f).exists();
+fn artifact_kind(name: &str, project: &Path, policy: &crate::guard::ScanExclusions) -> Option<&'static str> {
+    let has = |f: &str| !policy.blocks_root(&project.join(f)) && project.join(f).exists();
     let any = |fs: &[&str]| fs.iter().any(|f| has(f));
     match name {
         "node_modules" if has("package.json") => Some("npm packages"),
@@ -289,7 +301,7 @@ fn artifact_kind(name: &str, project: &Path) -> Option<&'static str> {
             Some("Web build cache")
         }
         "Pods" if has("Podfile") => Some("CocoaPods"),
-        ".venv" | "venv" if project.join(name).join("pyvenv.cfg").exists() => {
+        ".venv" | "venv" if has(&format!("{name}/pyvenv.cfg")) => {
             Some("Python environment")
         }
         ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox"

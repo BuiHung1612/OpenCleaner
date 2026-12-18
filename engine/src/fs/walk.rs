@@ -28,6 +28,9 @@ pub trait Visitor: Sync {
     /// Called for every entry of `dir` (which carries `tag`). For a directory, returning
     /// a tag walks into it with that tag; `None` skips it.
     fn entry(&self, dir: &Path, tag: u32, entry: &Entry) -> Option<u32>;
+    /// When set, entries in excluded trees never reach callbacks (including errors),
+    /// the work queue, aggregate sizes or logs.
+    fn policy(&self) -> Option<&crate::guard::ScanExclusions> { None }
     /// A subdirectory `entry` of `dir` that the listing says is empty, which `entry` has
     /// just agreed to walk into (as tag `tag`): a visitor that accounts for it here, as it
     /// would after reading it, returns true and it is not queued or read. The default
@@ -142,6 +145,7 @@ fn worker(
 ) {
     background();
     let mut subdirs = Vec::new();
+    let policy = visitor.policy().filter(|p| p.active());
     loop {
         let (dir, tag, seen) = {
             let mut q = state.lock().unwrap();
@@ -158,7 +162,9 @@ fn worker(
 
         subdirs.clear();
         if !cancel.load(Ordering::Relaxed) && !visitor.known(&dir, tag, seen, &mut subdirs) {
+            let blocked = policy.map(|p| p.entry_filter(&dir));
             let result = super::read_dir_cancellable(&dir, detail, cancel, &mut |e: &Entry| {
+                if blocked.as_ref().is_some_and(|entry| entry(e)) { return; }
                 if let Some(code) = e.error {
                     visitor.error(&dir.join(&e.name), tag, io::Error::from_raw_os_error(code));
                     return;

@@ -39,14 +39,86 @@ fn certutil_hash(out: &str) -> Option<String> {
     (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(hex)
 }
 
+#[cfg(any(windows, test))]
+struct UpdateStage(std::path::PathBuf);
+
+#[cfg(any(windows, test))]
+impl UpdateStage {
+    fn new(parent: &std::path::Path) -> std::io::Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..64 {
+            let dir = parent.join(format!(".opencleaner-update-{}-{stamp:x}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no unused update staging directory"))
+    }
+
+    fn new_exe(&self) -> std::path::PathBuf { self.0.join("download.exe") }
+    fn old_exe(&self) -> std::path::PathBuf { self.0.join("OpenCleaner-previous.exe") }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for UpdateStage {
+    fn drop(&mut self) {
+        // Only the download belongs to this cleanup. The previous version is deliberately
+        // kept for recovery, including if the new process starts but subsequently crashes.
+        let _ = std::fs::remove_file(self.new_exe());
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// Replace a running executable without writing to or deleting any pre-existing
+/// sibling files. A failed install or spawn puts the original path back. If another
+/// program prevents rollback, leave the previous version under its unique recovery path.
+#[cfg(any(windows, test))]
+fn activate_update(
+    exe: &std::path::Path,
+    stage: &UpdateStage,
+    mut move_new: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    restart: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let new = stage.new_exe();
+    let old = stage.old_exe();
+    move_new(exe, &old).map_err(|e| format!("Could not set aside the running OpenCleaner: {e}"))?;
+    let why = match move_new(&new, exe) {
+        Err(e) => format!("Could not install the update: {e}"),
+        Ok(()) => match restart(exe) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let why = format!("The update could not start: {e}");
+                if let Err(rollback) = move_new(exe, &new) {
+                    return Err(format!("{why}. Rollback failed ({rollback}). Previous version: {}", old.display()));
+                }
+                why
+            }
+        },
+    };
+    match move_new(&old, exe) {
+        Ok(()) => Err(format!("{why}. The previous version was restored.")),
+        Err(rollback) => Err(format!("{why}. Rollback failed ({rollback}). Previous version: {}", old.display())),
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use crate::ui::wide;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, HWND, LPARAM, S_OK, WPARAM};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_DELETE_ON_CLOSE, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
     use windows_sys::Win32::UI::Controls::*;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -95,38 +167,52 @@ mod win {
                 open(&super::issue_url(version, &os, &log, 7000));
             }
         }
-        // what the last update replaced (a running exe can be renamed, not deleted)
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::fs::remove_file(exe.with_extension("old.exe"));
-        }
         if crate::ui::reg_dword(crate::ui::SETTINGS_KEY, super::CHECK_VALUE) != Some(0) {
             check(false);
         }
     }
 
-    /// Downloads the new exe next to this one, checks it against the SHA-256 GitHub lists
-    /// for the release asset, swaps it in (the running exe is renamed aside) and starts it.
-    /// Returns only on failure, with what went wrong (empty when the user cancelled); this exe
-    /// is then left as it was.
+    /// A same-volume move that refuses to overwrite a destination that appeared meanwhile.
+    fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+        let wide_path = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let (src, dst) = (wide_path(from), wide_path(to));
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Stage and validate the new exe before touching the installed one.
     fn install(url: &str, digest: &str, size: u64, version: &str) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let new = exe.with_extension("new.exe");
-        let old = exe.with_extension("old.exe");
-        let new_s = new.to_string_lossy().into_owned();
+        let parent = exe.parent().ok_or("No OpenCleaner install directory.")?;
+        // Serialize updates across processes. create_new never opens someone else's
+        // file, and Windows removes this specific lock when its handle closes.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_WRITE | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .create_new(true)
+            .open(parent.join(".opencleaner-update.lock"))
+            .map_err(|e| format!("Could not lock the update directory: {e}"))?;
+        let stage = super::UpdateStage::new(parent)
+            .map_err(|e| format!("Could not stage the update: {e}"))?;
+        let new = stage.new_exe();
         download(url, &new, size, version)?;
-        let hash = quiet("certutil", &["-hashfile", &new_s, "SHA256"]).and_then(|o| super::certutil_hash(&o));
+        let new_s = new.to_str().ok_or("The update path is not valid text.")?;
+        let hash = quiet("certutil", &["-hashfile", new_s, "SHA256"]).and_then(|o| super::certutil_hash(&o));
         if hash.as_deref() != Some(digest.trim_start_matches("sha256:").to_ascii_lowercase().as_str()) {
-            let _ = std::fs::remove_file(&new);
             return Err("The download did not match the release (SHA-256 differs), so it was not installed.".into());
         }
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&exe, &old).map_err(|e| format!("Could not replace OpenCleaner: {e}"))?;
-        if let Err(e) = std::fs::rename(&new, &exe) {
-            let _ = std::fs::rename(&old, &exe);
-            return Err(format!("Could not replace OpenCleaner: {e}"));
-        }
-        Command::new(&exe).spawn().map_err(|e| format!("Installed, but could not start it: {e}"))?;
-        // the new version is running: this one ends here (asked first, so nothing is mid-way)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&new)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("Could not save the update to disk: {e}"))?;
+        super::activate_update(&exe, &stage, move_new, |path| Command::new(path).spawn().map(|_| ()))?;
+        drop(stage);
+        drop(lock);
         std::process::exit(0);
     }
 
@@ -282,6 +368,73 @@ mod tests {
         let spaced = format!("SHA256 hash of file x:\n{}\nCertUtil: ok\n", h.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap().to_uppercase()).collect::<Vec<_>>().join(" "));
         assert_eq!(certutil_hash(&spaced).as_deref(), Some(h));
         assert_eq!(certutil_hash("CertUtil: error\n"), None);
+    }
+
+    // Fake executables and injectable file moves: never launch an updater or a real binary.
+    #[test]
+    fn staged_install_preserves_unrelated_files_and_rolls_back_on_failures() {
+        use std::{fs, io, path::Path};
+        let root = UpdateStage::new(&std::env::temp_dir()).unwrap();
+        let exe = root.0.join("OpenCleaner.exe");
+        let user_file = root.0.join("OpenCleaner.old.exe");
+        let other_user_file = root.0.join("OpenCleaner.new.exe");
+        fs::write(&user_file, b"my backup").unwrap();
+        fs::write(&other_user_file, b"my unrelated file").unwrap();
+        let move_new = |from: &Path, to: &Path| {
+            if to.exists() {
+                Err(io::ErrorKind::AlreadyExists.into())
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        for failure in ["move", "launch", "rollback", "none"] {
+            fs::write(&exe, b"old version").unwrap();
+            let stage = UpdateStage::new(&root.0).unwrap();
+            let (new, old) = (stage.new_exe(), stage.old_exe());
+            fs::write(&new, b"new version").unwrap();
+            let result = activate_update(
+                &exe,
+                &stage,
+                |from, to| {
+                    if from == new && matches!(failure, "move" | "rollback") {
+                        if failure == "rollback" {
+                            fs::write(to, b"replacement from a different process").unwrap();
+                        }
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    move_new(from, to)
+                },
+                |_| {
+                    if failure == "launch" {
+                        Err(io::ErrorKind::Other.into())
+                    } else {
+                        assert_eq!(fs::read(&exe).unwrap(), b"new version");
+                        Ok(())
+                    }
+                },
+            );
+            drop(stage);
+            match failure {
+                "rollback" => {
+                    assert!(result.unwrap_err().contains(&old.display().to_string()));
+                    assert_eq!(fs::read(&exe).unwrap(), b"replacement from a different process");
+                    assert_eq!(fs::read(&old).unwrap(), b"old version");
+                }
+                "none" => {
+                    result.unwrap();
+                    assert_eq!(fs::read(&exe).unwrap(), b"new version");
+                    assert_eq!(fs::read(&old).unwrap(), b"old version");
+                }
+                _ => {
+                    assert!(result.unwrap_err().contains("previous version was restored"));
+                    assert_eq!(fs::read(&exe).unwrap(), b"old version");
+                    assert!(!old.exists());
+                }
+            }
+        }
+        assert_eq!(fs::read(&user_file).unwrap(), b"my backup");
+        assert_eq!(fs::read(&other_user_file).unwrap(), b"my unrelated file");
+        fs::remove_dir_all(&root.0).unwrap();
     }
 
     #[test]

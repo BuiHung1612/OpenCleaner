@@ -5,6 +5,9 @@ use crate::context::Context;
 use crate::fs::{self, Detail, Kind};
 use crate::rules::{is_clean_path, is_within, is_within_nocase};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -221,7 +224,7 @@ pub fn check_for(item: &Path, root: &Path, ctx: &Context, purpose: Purpose) -> R
 }
 
 /// The folders the user excluded in Settings, read once per data folder (tests each have
-/// their own) and kept until `set_exclusions` replaces them. `Err`: the file is there but
+/// their own) for each request and refreshed after a settings change. `Err`: the file is there but
 /// cannot be read, and then nothing may be removed (an empty list would protect nothing).
 type Loaded = Result<Vec<PathBuf>, Refusal>;
 static EXCLUDED: Mutex<Vec<(PathBuf, Loaded)>> = Mutex::new(Vec::new());
@@ -240,13 +243,177 @@ pub fn load_exclusions(ctx: &Context) -> Loaded {
     if let Some((_, list)) = cache.iter().find(|(d, _)| *d == ctx.data_dir) {
         return list.clone();
     }
-    let list = match std::fs::read(exclusions_file(ctx)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err(UNREADABLE),
-        Ok(b) => serde_json::from_slice(&b).map_err(|_| UNREADABLE),
-    };
+    let list = read_exclusions(ctx);
     cache.push((ctx.data_dir.clone(), list.clone()));
     list
+}
+
+fn read_exclusions(ctx: &Context) -> Loaded {
+    match std::fs::read(exclusions_file(ctx)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(UNREADABLE),
+        Ok(b) => serde_json::from_slice::<Vec<PathBuf>>(&b).ok()
+            .filter(|paths| paths.iter().all(|p| is_clean_path(p))).ok_or(UNREADABLE),
+    }
+}
+
+/// Read the actual policy once at each public request boundary: Settings is written in
+/// the app, while a separate, long-lived MCP process must see changes on its next call.
+pub(crate) fn refresh_exclusions(ctx: &Context) -> Result<(), Refusal> {
+    let mut cache = EXCLUDED.lock().unwrap();
+    let list = read_exclusions(ctx);
+    let result = list.as_ref().map(|_| ()).map_err(|why| *why);
+    cache.retain(|(d, _)| *d != ctx.data_dir);
+    cache.push((ctx.data_dir.clone(), list));
+    result
+}
+
+/// Same component semantics as rules::is_within_nocase. On macOS/Windows, preserve
+/// its Unicode lowercasing (including lossy conversion of non-text names). Common
+/// lowercase ASCII components need no allocation. Other platforms compare raw names.
+fn component_key(name: &OsStr) -> Cow<'_, OsStr> {
+    #[cfg(any(target_os = "macos", windows))]
+    if !name
+        .to_str()
+        .is_some_and(|s| s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return Cow::Owned(OsString::from(name.to_string_lossy().to_lowercase()));
+    }
+    Cow::Borrowed(name)
+}
+
+/// A path-component trie, not a string prefix: 'cache' never matches 'caches'.
+/// A flat arena also lets us drop a deeply nested (or non-existent) path iteratively.
+#[derive(Default)]
+struct Prefixes(Vec<Prefix>);
+
+#[derive(Default)]
+struct Prefix {
+    terminal: bool,
+    children: HashMap<OsString, usize>,
+}
+
+impl Prefixes {
+    fn insert(&mut self, path: &Path) {
+        if self.0.is_empty() {
+            self.0.push(Prefix::default());
+        }
+        let mut i = 0;
+        for c in path.components() {
+            if self.0[i].terminal {
+                return;
+            }
+            let next = self.0.len();
+            i = *self.0[i]
+                .children
+                .entry(component_key(c.as_os_str()).into_owned())
+                .or_insert(next);
+            if i == next {
+                self.0.push(Prefix::default());
+            }
+        }
+        self.0[i].terminal = true;
+    }
+
+    fn child(&self, node: &Prefix, name: &OsStr) -> Option<&Prefix> {
+        let i = node.children.get::<OsStr>(component_key(name).as_ref())?;
+        Some(&self.0[*i])
+    }
+
+    /// None: disjoint; terminal: excluded; nonterminal: contains an excluded path.
+    fn at(&self, path: &Path) -> Option<&Prefix> {
+        let mut node = self.0.first()?;
+        for c in path.components() {
+            if node.terminal {
+                break;
+            }
+            node = self.child(node, c.as_os_str())?;
+        }
+        Some(node)
+    }
+}
+
+/// A scan's policy snapshot. Resolve spellings and identities once, not per entry.
+/// Destructive checks still revalidate the actual object separately.
+#[derive(Default)]
+pub struct ScanExclusions {
+    paths: Prefixes,
+    ids: HashSet<(u64, u64)>,
+    parents: HashSet<(u64, u64)>,
+}
+
+impl ScanExclusions {
+    pub fn load(ctx: &Context) -> Result<Self, Refusal> {
+        let mut policy = Self::default();
+        let mut checked_parents = HashSet::new();
+        for p in load_exclusions(ctx)? {
+            policy.paths.insert(&p);
+            if let Ok(real) = std::fs::canonicalize(&p) {
+                if let Some(id) = identity(&real).filter(|id| id.ino != 0) {
+                    policy.ids.insert((id.dev, id.ino));
+                }
+                for parent in real.ancestors().skip(1) {
+                    if !checked_parents.contains(parent)
+                        && let Some(id) = identity(parent).filter(|id| id.ino != 0)
+                    {
+                        checked_parents.insert(parent.to_path_buf());
+                        policy.parents.insert((id.dev, id.ino));
+                    }
+                }
+                if real != p {
+                    policy.paths.insert(&real);
+                }
+            }
+        }
+        Ok(policy)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.paths.0.is_empty()
+    }
+
+    fn named(&self, p: &Path) -> bool {
+        self.paths.at(p).is_some_and(|node| node.terminal)
+    }
+
+    /// Position the lexical cursor once per opened directory. A child outside every
+    /// textual prefix still needs its bulk-provided identity check (e.g. firmlinks).
+    pub(crate) fn entry_filter<'a>(&'a self, dir: &Path) -> impl Fn(&fs::Entry) -> bool + 'a {
+        let node = self.paths.at(dir);
+        move |e| {
+            self.ids.contains(&(e.dev, e.ino))
+                || node.is_some_and(|n| {
+                    n.terminal
+                        || self
+                            .paths
+                            .child(n, &e.name)
+                            .is_some_and(|child| child.terminal)
+                })
+        }
+    }
+
+    pub(crate) fn blocks_root(&self, path: &Path) -> bool {
+        if !self.active() { return false; }
+        if self.named(path) { return true; }
+        let Ok(real) = std::fs::canonicalize(path) else { return true };
+        self.named(&real) || real.ancestors().filter_map(identity)
+            .any(|id| self.ids.contains(&(id.dev, id.ino)))
+    }
+
+    /// An indivisible candidate (an app bundle, cache or toolchain) must be omitted
+    /// rather than measured or offered incompletely when it contains an exclusion.
+    pub(crate) fn overlaps_tree(&self, path: &Path) -> bool {
+        self.active()
+            && (self.paths.at(path).is_some()
+                || self.blocks_root(path)
+                || identity(path).is_some_and(|id| self.parents.contains(&(id.dev, id.ino))))
+    }
+
+    pub(crate) fn check_root(&self, path: &Path) -> std::io::Result<()> {
+        if self.blocks_root(path) {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "path unavailable or excluded in Settings"))
+        } else { Ok(()) }
+    }
 }
 
 /// Folders never scanned into (empty when the list cannot be read: every removal is
@@ -258,19 +425,15 @@ pub fn exclusions(ctx: &Context) -> Vec<PathBuf> {
 /// Saves the list atomically (a crash leaves the old file or the new one, never half of
 /// one); only plain absolute paths are kept.
 pub fn set_exclusions(ctx: &Context, paths: Vec<PathBuf>) -> std::io::Result<()> {
-    let mut list: Vec<PathBuf> = paths.into_iter().filter(|p| is_clean_path(p)).collect();
+    if paths.iter().any(|p| !is_clean_path(p)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "exclusions must be absolute paths"));
+    }
+    let mut list = paths;
     list.sort();
     list.dedup();
-    std::fs::create_dir_all(&ctx.data_dir)?;
-    let tmp = ctx
-        .data_dir
-        .join(format!(".exclusions-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
-    if let Err(e) = std::fs::rename(&tmp, exclusions_file(ctx)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
     let mut cache = EXCLUDED.lock().unwrap();
+    std::fs::create_dir_all(&ctx.data_dir)?;
+    crate::fs::write_atomic(&exclusions_file(ctx), serde_json::to_vec_pretty(&list)?)?;
     cache.retain(|(d, _)| *d != ctx.data_dir);
     cache.push((ctx.data_dir.clone(), Ok(list)));
     Ok(())
@@ -346,15 +509,41 @@ pub fn check_trash_path(path: &Path, ctx: &Context) -> Result<PathBuf, Refusal> 
         return Err("no parent folder");
     };
     let real = std::fs::canonicalize(parent)
-        .map_err(|_| "the folder is gone")?
+        .map_err(|e| trash_path_error(&e, "the folder is gone"))?
         .join(name);
-    if std::fs::symlink_metadata(&real).is_err() {
-        return Err("no longer there");
-    }
+    std::fs::symlink_metadata(&real).map_err(|e| trash_path_error(&e, "no longer there"))?;
     for p in [path, real.as_path()] {
         if let Some(why) = exclusion_refusal(p, ctx) {
             return Err(why);
         }
+    }
+    Ok(real)
+}
+
+fn trash_path_error(error: &std::io::Error, missing: Refusal) -> Refusal {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+        NotFound | NotADirectory => missing,
+        PermissionDenied => "the system would not allow checking this path",
+        _ => "could not verify the selected path",
+    }
+}
+
+/// Stable, lossless representation across Rust and JSON frontends (file IDs may exceed
+/// the range exactly representable by a JSON number in other clients).
+pub fn space_token(e: &fs::Entry) -> Option<String> {
+    if e.ino == 0 || e.error.is_some() || e.mount_point || e.kind == Kind::Other {
+        return None;
+    }
+    Some(format!("{}:{}:{:?}:{}:{}", e.dev, e.ino, e.kind, e.len, e.mtime))
+}
+
+pub fn check_trash_path_checked(path: &Path, expected: &str, ctx: &Context) -> Result<PathBuf, Refusal> {
+    let real = check_trash_path(path, ctx)?;
+    let entry = fs::stat(&real, Detail::Basic).map_err(|e| trash_path_error(&e, "no longer there"))?;
+    let found = space_token(&entry);
+    if found.as_deref() != Some(expected) {
+        return Err("the item changed since it was selected; scan again");
     }
     Ok(real)
 }
@@ -467,4 +656,75 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
 /// The path still names the object that was measured (not replaced, not a new link).
 pub fn still_same(path: &Path, was: &Identity) -> bool {
     identity(path).is_some_and(|now| now == *was)
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    /// Equivalence to the previous lexical predicate, including overlap/containment.
+    fn compare(roots: &[PathBuf], paths: &[PathBuf]) {
+        for rev in [false, true] {
+            let mut ix = Prefixes::default();
+            for i in 0..roots.len() {
+                ix.insert(&roots[if rev { roots.len() - 1 - i } else { i }]);
+            }
+            for p in paths {
+                let inside = roots.iter().any(|r| is_within_nocase(p, r));
+                let overlaps = inside || roots.iter().any(|r| is_within_nocase(r, p));
+                let node = ix.at(p);
+                assert_eq!(node.is_some_and(|n| n.terminal), inside, "{p:?}");
+                assert_eq!(node.is_some(), overlaps, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_component_prefixes_match_scan_policy() {
+        let base = std::env::temp_dir().join("oc-lexical-only");
+        let under = |p: &str| base.join(p);
+        let roots = [
+            "Keep",
+            "Keep/nested",
+            "keep2/A",
+            "ÄBC",
+            "é",
+            "not-created/y",
+        ]
+        .map(under);
+        let paths = [
+            "",
+            "Keep",
+            "KEEP",
+            "keep/deep",
+            "keeper",
+            "keep2",
+            "keep2/A/file",
+            "keep2/alongside",
+            "äbc/X",
+            "é",
+            "é/child",
+            "not-created",
+            "not-created/z",
+            "not-created/y/future",
+        ]
+        .map(under);
+        compare(&[], &paths);
+        compare(&roots, &paths);
+        let volume_root = base.ancestors().last().unwrap().to_owned();
+        compare(
+            &[volume_root.clone(), roots[0].clone()],
+            &[volume_root, base],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nontext_names_keep_the_platforms_comparison_behavior() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = std::env::temp_dir().join("oc-nontext-only");
+        let one = base.join(OsString::from_vec(vec![0xfe]));
+        let two = base.join(OsString::from_vec(vec![0xff]));
+        compare(std::slice::from_ref(&one), &[one.join("x"), two, base]);
+    }
 }

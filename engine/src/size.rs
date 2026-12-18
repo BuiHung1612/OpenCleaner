@@ -90,6 +90,14 @@ pub fn measure_with(
     links: &Links,
     cancel: &AtomicBool,
 ) -> io::Result<Report> {
+    measure_filtered(path, opts, links, cancel, &crate::guard::ScanExclusions::default())
+}
+
+pub fn measure_filtered(
+    path: &Path, opts: &Options, links: &Links, cancel: &AtomicBool,
+    policy: &crate::guard::ScanExclusions,
+) -> io::Result<Report> {
+    policy.check_root(path)?;
     let detail = if opts.mode == Mode::Freed {
         Detail::Freed
     } else {
@@ -116,6 +124,7 @@ pub fn measure_with(
     }
 
     let sizer = Sizer {
+        policy,
         opts,
         links,
         bytes: AtomicU64::new(if opts.mode == Mode::Allocated {
@@ -152,6 +161,7 @@ pub fn measure_with(
 type FreedLink = (u32, u32, u64);
 
 struct Sizer<'a> {
+    policy: &'a crate::guard::ScanExclusions,
     opts: &'a Options,
     links: &'a Links,
     bytes: AtomicU64,
@@ -164,6 +174,8 @@ struct Sizer<'a> {
 }
 
 impl Visitor for Sizer<'_> {
+    fn policy(&self) -> Option<&crate::guard::ScanExclusions> { Some(self.policy) }
+
     fn entry(&self, dir: &Path, tag: u32, e: &Entry) -> Option<u32> {
         match e.kind {
             Kind::Dir => {

@@ -38,6 +38,9 @@ pub struct Item {
     /// A real item the user may act on. Overview rows (Home, Applications, System &
     /// other…) are summaries and must never be offered for removal.
     pub selectable: bool,
+    /// Opaque identity/content stamp captured by the listing, not at removal time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash_token: Option<String>,
     /// Stands for the many smaller files of the folder, listed as one row (`merge_small`).
     /// Its path is the folder itself; it can be neither opened nor removed.
     pub rest: bool,
@@ -68,6 +71,7 @@ struct Part {
     /// Size known without walking (files, symlinks, mount points)
     fixed: u64,
     walk: bool,
+    trash_token: Option<String>,
 }
 
 /// Sizes the children of `dir`, calling `progress` with partial results while it runs.
@@ -78,11 +82,23 @@ pub fn list(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Listing),
 ) -> io::Result<Listing> {
-    // a whole-drive scan on Windows lists from the NTFS file table when it may read it
-    let _mft = fs::mft_session(dir, cancel);
+    list_filtered(dir, cache, cancel, progress, &crate::guard::ScanExclusions::default())
+}
+
+pub(crate) fn list_filtered(
+    dir: &Path, cache: Option<&Path>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Listing),
+    policy: &crate::guard::ScanExclusions,
+) -> io::Result<Listing> {
+    policy.check_root(dir)?;
+    // The MFT indexes the entire volume; aggregate cache records cannot subtract hidden
+    // children. Neither may be read or populated during a filtered scan.
+    let cache = cache.filter(|_| !policy.active());
+    let _mft = (!policy.active()).then(|| fs::mft_session(dir, cancel));
     let links = Links::default();
     let mut parts = Vec::new();
+    let blocked = policy.entry_filter(dir);
     fs::read_dir(dir, Detail::Basic, &mut |e: &Entry| {
+        if blocked(e) { return; }
         let walk = e.kind == Kind::Dir && !e.mount_point && e.error.is_none();
         // a directory's own blocks count; a mount point is another volume (0); a hard-linked
         // file counts once
@@ -94,6 +110,7 @@ pub fn list(
             is_dir: e.kind == Kind::Dir,
             fixed: if counted { e.alloc } else { 0 },
             walk,
+            trash_token: crate::guard::space_token(e),
         });
     })?;
     Ok(measure(
@@ -101,6 +118,7 @@ pub fn list(
         false,
         parts,
         HashMap::new(),
+        policy,
         links,
         cache,
         cancel,
@@ -115,16 +133,25 @@ pub fn overview(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Listing),
 ) -> io::Result<Listing> {
+    overview_filtered(cache, cancel, progress, &crate::guard::ScanExclusions::default())
+}
+
+pub(crate) fn overview_filtered(
+    cache: Option<&Path>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Listing),
+    policy: &crate::guard::ScanExclusions,
+) -> io::Result<Listing> {
+    let cache = cache.filter(|_| !policy.active());
     let mut parts = Vec::new();
     let mut skip: HashMap<PathBuf, Vec<OsString>> = HashMap::new();
     for (name, path) in overview_roots() {
-        if fs::stat(&path, Detail::Basic).is_ok_and(|e| e.kind == Kind::Dir) {
+        if !policy.blocks_root(&path) && fs::stat(&path, Detail::Basic).is_ok_and(|e| e.kind == Kind::Dir) {
             parts.push(Part {
                 name,
                 path,
                 is_dir: true,
                 fixed: 0,
                 walk: true,
+                trash_token: None,
             });
         }
     }
@@ -143,12 +170,13 @@ pub fn overview(
         true,
         parts,
         skip,
+        policy,
         Links::default(),
         cache,
         cancel,
         progress,
     );
-    if let Some(used) = volume_used(Path::new(&root_volume())) {
+    if !policy.active() && let Some(used) = volume_used(Path::new(&root_volume())) {
         let rest = used.saturating_sub(listing.total_size);
         if rest > 0 && !listing.cancelled {
             listing.entries.push(Item {
@@ -159,6 +187,7 @@ pub fn overview(
                 is_dir: false,
                 scan_status: "complete",
                 selectable: false,
+                trash_token: None,
                 rest: false,
                 cleanable: false,
                 denied: false,
@@ -181,6 +210,7 @@ fn measure(
     overview: bool,
     parts: Vec<Part>,
     skip: HashMap<PathBuf, Vec<OsString>>,
+    policy: &crate::guard::ScanExclusions,
     links: Links,
     cache: Option<&Path>,
     cancel: &AtomicBool,
@@ -199,6 +229,7 @@ fn measure(
         dircache::Marks::start(&watched)
     });
     let mut sizer = PartSizer {
+        policy,
         left: parts
             .iter()
             .map(|p| AtomicU64::new(u64::from(p.walk)))
@@ -259,6 +290,7 @@ fn measure(
             rows,
             |r| {
                 let p = &parts[r.i];
+                let selectable = !overview && p.trash_token.is_some() && !protected(&p.path);
                 Item {
                     name: p.name.clone(),
                     path: p.path.clone(),
@@ -266,7 +298,8 @@ fn measure(
                     files: r.files,
                     is_dir: p.is_dir,
                     scan_status: r.status,
-                    selectable: !overview && !protected(&p.path),
+                    selectable,
+                    trash_token: if selectable { p.trash_token.clone() } else { None },
                     rest: false,
                     cleanable: false,
                     denied: sizer.denied[r.i].load(Ordering::Relaxed),
@@ -298,7 +331,7 @@ fn measure(
     });
     let mut listing = snapshot(true);
     if !overview && let Some(dir) = &path {
-        mark_cleanable(&mut listing.entries);
+        mark_cleanable(&mut listing.entries, policy);
         merge_small(dir, &mut listing.entries);
     }
     if let Some(dir) = cache {
@@ -310,11 +343,11 @@ fn measure(
 
 /// Flags the folders of a finished listing that a tool regenerates. Before `merge_small`:
 /// the project file that vouches for one (a small `package.json`) may be merged away.
-fn mark_cleanable(entries: &mut [Item]) {
+fn mark_cleanable(entries: &mut [Item], policy: &crate::guard::ScanExclusions) {
     let names: std::collections::HashSet<String> = entries.iter().map(|e| e.name.clone()).collect();
     for e in entries.iter_mut().filter(|e| e.is_dir) {
-        e.cleanable =
-            crate::cleanable::is_cleanable(&e.path, &e.name, e.size, |m| names.contains(m));
+        e.cleanable = crate::cleanable::is_cleanable_when(&e.path, &e.name, e.size,
+            |m| names.contains(m), || !policy.blocks_root(&e.path.join("CACHEDIR.TAG")));
     }
 }
 
@@ -368,6 +401,7 @@ fn merge_small(dir: &Path, entries: &mut Vec<Item>) {
         is_dir: false,
         scan_status: if partial { "partial" } else { "complete" },
         selectable: false,
+                trash_token: None,
         rest: true,
         cleanable: false,
         denied,
@@ -450,6 +484,7 @@ mod tests {
             is_dir: true,
             scan_status: r.status,
             selectable: true,
+            trash_token: None,
             rest: false,
             cleanable: false,
             denied: false,
@@ -481,6 +516,7 @@ mod merge_tests {
             is_dir,
             scan_status: "complete",
             selectable: true,
+            trash_token: None,
             rest: false,
             cleanable: false,
             denied: false,
@@ -529,7 +565,8 @@ thread_local! {
     static READING: RefCell<Option<Rec>> = const { RefCell::new(None) };
 }
 
-struct PartSizer {
+struct PartSizer<'a> {
+    policy: &'a crate::guard::ScanExclusions,
     /// directories of each part queued or being read; 0: the part is fully sized
     left: Vec<AtomicU64>,
     /// The cache, once its background read is done (until then folders are read as usual)
@@ -555,7 +592,7 @@ struct PartSizer {
     late: Mutex<Vec<(PathBuf, u32)>>,
 }
 
-impl PartSizer {
+impl PartSizer<'_> {
     fn skipped(&self, dir: &Path, name: &std::ffi::OsStr) -> bool {
         !self.skip.is_empty()
             && self
@@ -589,7 +626,9 @@ fn stat_ids(dir: &Path) -> Result<Seen, bool> {
     })
 }
 
-impl Visitor for PartSizer {
+impl Visitor for PartSizer<'_> {
+    fn policy(&self) -> Option<&crate::guard::ScanExclusions> { Some(self.policy) }
+
     fn known(&self, dir: &Path, tag: u32, seen: Option<Seen>, subdirs: &mut Vec<Queued>) -> bool {
         let Some(cache) = &self.cache else {
             return false;
@@ -766,8 +805,8 @@ fn offline_cloud(err: &io::Error) -> bool {
 #[cfg(target_os = "macos")]
 fn overview_roots() -> Vec<(String, PathBuf)> {
     // ~/Library stays inside Home: opening Home then lists it, and the sizes add up
-    vec![
-        ("Home".into(), home()),
+    let mut roots = vec![
+
         ("Applications".into(), PathBuf::from("/Applications")),
         ("System Library".into(), PathBuf::from("/Library")),
         // what the volume holds outside those three: named, so "System & other" is only
@@ -776,14 +815,16 @@ fn overview_roots() -> Vec<(String, PathBuf)> {
         ("Private data".into(), PathBuf::from("/private")),
         ("Optional software".into(), PathBuf::from("/opt")),
         ("Unix tools".into(), PathBuf::from("/usr")),
-    ]
+    ];
+    if let Ok(home) = crate::context::Context::home_from_env() { roots.insert(0, ("Home".into(), home)); }
+    roots
 }
 
 #[cfg(windows)]
 fn overview_roots() -> Vec<(String, PathBuf)> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let mut roots = Vec::new();
-    if let Some(p) = env("USERPROFILE") {
+    if let Ok(p) = crate::context::Context::home_from_env() {
         roots.push(("Home".into(), p));
     }
     for (name, var) in [
@@ -801,14 +842,7 @@ fn overview_roots() -> Vec<(String, PathBuf)> {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn overview_roots() -> Vec<(String, PathBuf)> {
-    vec![("Home".into(), home())]
-}
-
-#[cfg(not(windows))]
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    crate::context::Context::home_from_env().ok().map(|h| ("Home".into(), h)).into_iter().collect()
 }
 
 #[cfg(windows)]

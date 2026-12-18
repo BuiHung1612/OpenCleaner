@@ -255,6 +255,9 @@ struct MainView: View {
         .task { version = await Engine.ask(["op": "version"]).version.string }
         .task { await lens.refreshVolumes() }
         .task { Updater.startAutomaticChecks(); CrashReports.offer() }
+        .onReceive(NotificationCenter.default.publisher(for: .openCleanerExclusionsChanged)) { _ in
+            lens.exclusionsChanged()
+        }
         .onReceive(Automation.shared.$openModule.compactMap { $0 }) { module = $0; Automation.shared.openModule = nil }
         .sheet(isPresented: Binding(get: { !welcomed }, set: { if !$0 { welcomed = true } })) { Welcome() }
     }
@@ -733,7 +736,7 @@ struct ErrorBanner: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.warn)
-            Text(verbatim: message).font(.app(13)).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: message).font(.app(13)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             Spacer()
             if let retry { Button(String(localized: "Try Again"), action: retry).buttonStyle(.pill) }
         }
@@ -897,4 +900,8 @@ struct RefreshBanner: View {
     static func age(_ date: Date) -> String {
         date.formatted(.relative(presentation: .named))
     }
+}
+
+extension Notification.Name {
+    static let openCleanerExclusionsChanged = Notification.Name("OpenCleanerExclusionsChanged")
 }

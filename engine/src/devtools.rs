@@ -6,7 +6,7 @@
 
 use crate::context::Context;
 use crate::ledger;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -34,6 +34,7 @@ pub struct Listing {
     pub docker: &'static str,
     /// The Docker context the commands go to ("default", "orbstack", "DOCKER_HOST"…)
     pub docker_context: String,
+    pub docker_target: Option<DockerTarget>,
     /// Why some Docker items are not offered (empty when all are)
     pub docker_note: String,
     /// Xcode's simulators are set up for this user
@@ -60,44 +61,63 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEAN_TIMEOUT: Duration = Duration::from_secs(600);
 const XCRUN: &str = "/usr/bin/xcrun";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerTarget {
+    context: String,
+    endpoint: String,
+    daemon_id: String,
+}
+
 pub fn list(ctx: &Context) -> Listing {
+    let docker = docker_cli(ctx);
+    list_with_docker(ctx, docker.as_deref())
+}
+
+fn list_with_docker(ctx: &Context, docker: Option<&Path>) -> Listing {
     let mut out = Listing {
         docker: "missing",
         ..Default::default()
     };
-    if let Some(docker) = docker_cli(ctx) {
-        let (context, endpoint) = docker_endpoint(&docker);
-        out.docker_context = context;
-        if !endpoint
-            .as_deref()
-            .is_some_and(|e| local_endpoint(e, &ctx.home))
-        {
-            // a remote (or unknown) daemon: its space is not this Mac's, never cleaned here
-            out.docker = "remote";
-            out.docker_note = format!(
-                "Docker points to {}, not a daemon on this computer: nothing is cleaned there.",
-                endpoint.as_deref().unwrap_or("an unknown daemon")
-            );
-        } else {
-            match output(&docker, &["system", "df", "--format", "{{json .}}"]) {
-                Some(text) => {
-                    out.docker = "running";
-                    out.items.extend(docker_items(&text));
-                    let api = output(&docker, &["version", "--format", "{{.Server.APIVersion}}"]);
-                    if !api.as_deref().is_some_and(keeps_named_volumes) {
-                        // older engines' `volume prune` also deletes named volumes
-                        out.items.retain(|i| i.id != "docker.volumes");
-                        out.docker_note =
-                            "Unused volumes are not offered: it needs Docker Engine 23 or newer."
-                                .into();
-                    }
+    if let Some(docker) = docker {
+        let (context, endpoint) = docker_endpoint(docker);
+        out.docker_context = context.clone();
+        if let Some(endpoint) = endpoint.and_then(|e| checked_local_endpoint(&e, &ctx.home)) {
+            out.docker = "stopped";
+            if let Some(daemon_id) = docker_daemon_id(docker, &endpoint)
+                && let Some(text) = docker_output(
+                    docker,
+                    &endpoint,
+                    &["system", "df", "--format", "{{json .}}"],
+                )
+                && docker_daemon_id(docker, &endpoint).as_deref() == Some(daemon_id.as_str())
+            {
+                out.docker = "running";
+                out.items.extend(docker_items(&text));
+                if !docker_can_prune_volumes(docker, &endpoint) {
+                    out.items.retain(|i| i.id != "docker.volumes");
+                    out.docker_note =
+                        "Unused volumes are not offered: it needs Docker Engine 23 or newer."
+                            .into();
                 }
-                None => out.docker = "stopped",
+                out.docker_target = Some(DockerTarget {
+                    context,
+                    endpoint,
+                    daemon_id,
+                });
             }
+        } else {
+            out.docker = "remote";
+            out.docker_note =
+                "Docker does not point to a verified local endpoint: nothing is cleaned there."
+                    .into();
         }
     }
     // without this folder, xcrun could offer to install the developer tools instead
-    if cfg!(target_os = "macos") && ctx.home.join("Library/Developer/CoreSimulator").is_dir() {
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else {
+        return out;
+    };
+    let sim = ctx.home.join("Library/Developer/CoreSimulator");
+    if cfg!(target_os = "macos") && !policy.overlaps_tree(&sim) && sim.is_dir() {
         let xcrun = Path::new(XCRUN);
         let devices = output(xcrun, &["simctl", "list", "devices", "-j"]);
         let runtimes = output(xcrun, &["simctl", "runtime", "list", "-j"]);
@@ -141,8 +161,11 @@ fn android_sdk(ctx: &Context) -> Option<PathBuf> {
     } else {
         Some(ctx.home.join("Library/Android/sdk"))
     };
-    env.chain(default)
-        .find(|p| p.join("platform-tools").is_dir() || p.join("system-images").is_dir())
+    let policy = crate::guard::ScanExclusions::load(ctx).ok()?;
+    env.chain(default).find(|p| {
+        !policy.overlaps_tree(p)
+            && (p.join("platform-tools").is_dir() || p.join("system-images").is_dir())
+    })
 }
 
 fn sdkmanager(sdk: &Path) -> Option<PathBuf> {
@@ -181,7 +204,10 @@ fn avd_home(ctx: &Context) -> PathBuf {
 
 /// System images no emulator uses, and NDKs older than the newest one installed.
 fn android_items(ctx: &Context, sdk: &Path) -> Vec<Item> {
-    let used = used_system_images(&avd_home(ctx));
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else {
+        return Vec::new();
+    };
+    let used = used_system_images_filtered(&avd_home(ctx), &policy);
     let size = |p: &Path| {
         let opts = crate::size::Options {
             mode: crate::size::Mode::Freed,
@@ -292,10 +318,23 @@ fn android_package(parts: &[&str]) -> Option<String> {
 /// folders in `avd_home` and wherever a `<name>.ini` there points (`path=`). None when the
 /// folder cannot be read: then no image is offered, rather than all of them.
 pub fn used_system_images(avd_home: &Path) -> Option<HashSet<String>> {
+    used_system_images_filtered(avd_home, &crate::guard::ScanExclusions::default())
+}
+
+fn used_system_images_filtered(
+    avd_home: &Path,
+    policy: &crate::guard::ScanExclusions,
+) -> Option<HashSet<String>> {
+    if policy.overlaps_tree(avd_home) {
+        return None;
+    }
     let mut folders: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(avd_home).ok()?.flatten() {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "ini") {
+            if policy.blocks_root(&path) {
+                return None;
+            }
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             folders.extend(
                 text.lines()
@@ -308,7 +347,11 @@ pub fn used_system_images(avd_home: &Path) -> Option<HashSet<String>> {
     }
     let mut used = HashSet::new();
     for folder in folders {
-        let Ok(text) = std::fs::read_to_string(folder.join("config.ini")) else {
+        let ini = folder.join("config.ini");
+        if policy.blocks_root(&ini) {
+            return None;
+        }
+        let Ok(text) = std::fs::read_to_string(ini) else {
             continue;
         };
         for line in text.lines() {
@@ -326,10 +369,10 @@ pub fn used_system_images(avd_home: &Path) -> Option<HashSet<String>> {
 }
 
 /// Runs the cleanup of each chosen item still offered, and measures what it freed.
-pub fn clean(ctx: &Context, ids: &[String]) -> Outcome {
+pub fn clean(ctx: &Context, ids: &[String], approved: Option<&DockerTarget>) -> Outcome {
     let started = ledger::now();
-    let before = list(ctx);
     let docker = docker_cli(ctx);
+    let before = list_with_docker(ctx, docker.as_deref());
     let mut out = Outcome::default();
     let mut done = Vec::new();
     for id in ids {
@@ -338,11 +381,45 @@ pub fn clean(ctx: &Context, ids: &[String]) -> Outcome {
             out.failures.push(format!("{id}: not available"));
             continue;
         }
+        let target = if id.starts_with("docker.") {
+            let Some(target) = approved.filter(|t| before.docker_target.as_ref() == Some(t)) else {
+                out.failures.push(format!(
+                    "{id}: Docker target changed; refresh and review the selection"
+                ));
+                continue;
+            };
+            let Some(cli) = docker.as_deref() else {
+                continue;
+            };
+            let (context, endpoint) = docker_endpoint(cli);
+            if context != target.context
+                || endpoint
+                    .as_deref()
+                    .and_then(|e| checked_local_endpoint(e, &ctx.home))
+                    .as_ref()
+                    != Some(&target.endpoint)
+                || docker_daemon_id(cli, &target.endpoint).as_deref()
+                    != Some(target.daemon_id.as_str())
+                || (id == "docker.volumes" && !docker_can_prune_volumes(cli, &target.endpoint))
+            {
+                out.failures.push(format!(
+                    "{id}: Docker target or capabilities changed; refresh and review"
+                ));
+                continue;
+            }
+            Some(target.endpoint.as_str())
+        } else {
+            None
+        };
         let Some((program, args)) = command(ctx, id, docker.as_deref()) else {
             continue;
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run(&program, &args, CLEAN_TIMEOUT) {
+        let result = match target {
+            Some(endpoint) => run_docker(&program, Some(endpoint), &args, CLEAN_TIMEOUT),
+            None => run(&program, &args, CLEAN_TIMEOUT),
+        };
+        match result {
             Ok((true, _, _)) => {
                 out.ran.push(id.clone());
                 done.push(id);
@@ -351,10 +428,11 @@ pub fn clean(ctx: &Context, ids: &[String]) -> Outcome {
             Err(e) => out.failures.push(format!("{id}: {e}")),
         }
     }
-    let after = list(ctx);
+    let after = list_with_docker(ctx, docker.as_deref());
     let bytes = |l: &Listing, id: &str| l.items.iter().find(|i| i.id == id).map_or(0, |i| i.bytes);
     out.freed = done
         .iter()
+        .filter(|id| !id.starts_with("docker.") || before.docker_target == after.docker_target)
         .map(|id| bytes(&before, id).saturating_sub(bytes(&after, id)))
         .sum();
     ledger::Writer::open(ctx).write(&ledger::Line::Session {
@@ -449,6 +527,15 @@ fn run(
     if let Some(java) = java_home() {
         command.env("JAVA_HOME", java);
     }
+    execute(command, program, args, timeout)
+}
+
+fn execute(
+    mut command: Command,
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<(bool, String, String)> {
     // docker.exe and sdkmanager.bat are console programs: no console window over the app
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
@@ -460,56 +547,289 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()?;
     let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut s = String::new();
             if let Some(mut p) = pipe {
                 let _ = p.read_to_string(&mut s);
             }
-            s
-        })
+            let _ = tx.send(s);
+        });
+        rx
     };
     let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("did not finish within {} s; stopped", timeout.as_secs()),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
-    Ok((status.success(), out, err))
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        let status = wait_child(&mut child, deadline)?.ok_or_else(|| timed_out(timeout))?;
+        let receive = |rx: std::sync::mpsc::Receiver<String>| {
+            rx.recv_timeout(remaining(deadline)).map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => timed_out(timeout),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    std::io::Error::other("could not read command output")
+                }
+            })
+        };
+        Ok((status.success(), receive(stdout)?, receive(stderr)?))
+    })();
+    if result.is_err() {
+        // Killing an already reaped child is a no-op in std. Never leave a timed-out
+        // direct child running. Inherited pipes also cannot block the caller past deadline.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
-/// The current Docker context's name and daemon address: DOCKER_HOST when set, else
-/// `docker context inspect` (the current context).
-fn docker_endpoint(docker: &Path) -> (String, Option<String>) {
-    if let Some(host) = std::env::var("DOCKER_HOST").ok().filter(|h| !h.is_empty()) {
-        return ("DOCKER_HOST".into(), Some(host));
-    }
-    let text = output(
-        docker,
-        &[
-            "context",
-            "inspect",
-            "--format",
-            "{{.Name}} {{.Endpoints.docker.Host}}",
-        ],
+fn timed_out(timeout: Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("did not finish within {:?}; stopped waiting", timeout),
     )
-    .unwrap_or_default();
-    let mut parts = text.trim().splitn(2, ' ');
-    let name = parts.next().unwrap_or("").to_string();
-    let host = parts.next().map(str::trim).filter(|h| !h.is_empty());
-    (name, host.map(String::from))
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+#[cfg(target_os = "macos")]
+fn wait_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let watch = libc::kevent {
+        ident: child.id() as _,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // Keep the registration separate so EINTR on the blocking wait never re-adds it.
+    if unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            &watch,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        let error = std::io::Error::last_os_error();
+        return match child.try_wait()? {
+            Some(status) => Ok(Some(status)), // exited before registration
+            None => Err(error),
+        };
+    }
+    loop {
+        let duration = remaining(deadline);
+        let timeout = libc::timespec {
+            tv_sec: duration.as_secs() as _,
+            tv_nsec: duration.subsec_nanos() as _,
+        };
+        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        match unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                event.as_mut_ptr(),
+                1,
+                &timeout,
+            )
+        } {
+            0 => return child.try_wait(),
+            n if n > 0 => return child.wait().map(Some),
+            _ => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                if remaining(deadline).is_zero() {
+                    return child.try_wait();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let millis = remaining(deadline)
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u32::MAX as u128 - 1) as u32;
+    match unsafe { WaitForSingleObject(child.as_raw_handle().cast(), millis) } {
+        WAIT_OBJECT_0 => child.wait().map(Some),
+        WAIT_TIMEOUT => child.try_wait(),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn wait_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let delay = remaining(deadline);
+        if delay.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(delay.min(Duration::from_millis(5)));
+    }
+}
+
+/// DOCKER_CONTEXT overrides DOCKER_HOST, then Docker's configured current context.
+fn preferred_docker(
+    context: Option<String>,
+    host: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if let Some(name) = context.filter(|v| !v.is_empty()) {
+        (Some(name), None)
+    } else {
+        (None, host.filter(|v| !v.is_empty()))
+    }
+}
+
+fn docker_endpoint(docker: &Path) -> (String, Option<String>) {
+    let env = |name| std::env::var_os(name).map(|v| v.into_string()).transpose();
+    let (Ok(context), Ok(host)) = (env("DOCKER_CONTEXT"), env("DOCKER_HOST")) else {
+        return (String::new(), None);
+    };
+    let (context, host) = preferred_docker(context, host);
+    if host.is_some() {
+        return ("DOCKER_HOST".into(), host);
+    }
+    let mut args = vec!["context", "inspect", "--format", "{{json .}}", "--"];
+    if let Some(name) = context.as_deref() {
+        args.push(name);
+    }
+    let inspected = run_docker(docker, None, &args, LIST_TIMEOUT)
+        .ok()
+        .filter(|(ok, _, _)| *ok)
+        .and_then(|(_, text, _)| serde_json::from_str::<Value>(&text).ok());
+    let name = inspected
+        .as_ref()
+        .and_then(|v| v["Name"].as_str())
+        .map(str::to_owned)
+        .or(context)
+        .unwrap_or_default();
+    let host = inspected
+        .as_ref()
+        .and_then(|v| v["Endpoints"]["docker"]["Host"].as_str())
+        .map(str::to_owned);
+    (name, host)
+}
+
+fn docker_daemon_id(docker: &Path, endpoint: &str) -> Option<String> {
+    docker_output(docker, endpoint, &["info", "--format", "{{.ID}}"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "<no value>")
+}
+
+fn docker_can_prune_volumes(docker: &Path, endpoint: &str) -> bool {
+    docker_output(
+        docker,
+        endpoint,
+        &["version", "--format", "{{.Server.APIVersion}}"],
+    )
+    .as_deref()
+    .is_some_and(keeps_named_volumes)
+}
+
+fn docker_output(program: &Path, endpoint: &str, args: &[&str]) -> Option<String> {
+    let (ok, text, _) = run_docker(program, Some(endpoint), args, LIST_TIMEOUT).ok()?;
+    ok.then_some(text)
+}
+
+/// No context, TLS option or forced API version may be inherited by pinned calls.
+fn run_docker(
+    program: &Path,
+    endpoint: Option<&str>,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<(bool, String, String)> {
+    let (command, args) = docker_command(program, endpoint, args);
+    execute(command, program, &args, timeout)
+}
+
+fn docker_command<'a>(
+    program: &Path,
+    endpoint: Option<&'a str>,
+    args: &[&'a str],
+) -> (Command, Vec<&'a str>) {
+    let mut command = Command::new(program);
+    for key in [
+        "DOCKER_CONTEXT",
+        "DOCKER_HOST",
+        "DOCKER_TLS",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "DOCKER_API_VERSION",
+    ] {
+        command.env_remove(key);
+    }
+    if args.starts_with(&["builder", "prune"]) {
+        // Docker CLI can forward "builder" to Buildx, which can select a different,
+        // potentially remote builder. Force the built-in engine prune command.
+        command
+            .env("DOCKER_BUILDKIT", "0")
+            .env_remove("BUILDX_BUILDER");
+    }
+    let mut pinned = Vec::with_capacity(args.len() + 2);
+    if let Some(endpoint) = endpoint {
+        pinned.extend(["--host", endpoint]);
+    }
+    pinned.extend_from_slice(args);
+    (command, pinned)
+}
+
+/// Pin the actual Unix socket, not a symlink that can be redirected independently of a
+/// Docker context. A local socket can still be managed by a forwarding program.
+fn checked_local_endpoint(endpoint: &str, home: &Path) -> Option<String> {
+    if !local_endpoint(endpoint, home) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let socket = std::fs::canonicalize(endpoint.strip_prefix("unix://")?).ok()?;
+        if !std::fs::metadata(&socket).ok()?.file_type().is_socket() {
+            return None;
+        }
+        let resolved = format!("unix://{}", socket.to_str()?);
+        local_endpoint(&resolved, home).then_some(resolved)
+    }
+    #[cfg(windows)]
+    {
+        endpoint
+            .starts_with("npipe://")
+            .then(|| endpoint.to_owned())
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 /// A daemon on this computer: a Unix socket in the user's home (Docker Desktop, OrbStack,
@@ -722,6 +1042,47 @@ mod tests {
     }
 
     #[test]
+    fn docker_context_overrides_host() {
+        let host = Some("unix:///var/run/docker.sock".to_owned());
+        assert_eq!(
+            preferred_docker(Some("remote-name".into()), host.clone()),
+            (Some("remote-name".into()), None)
+        );
+        assert_eq!(
+            preferred_docker(Some(String::new()), host.clone()),
+            (None, host)
+        );
+        assert_eq!(preferred_docker(None, None), (None, None));
+    }
+
+    #[test]
+    fn pinned_docker_disables_context_and_buildx_overrides() {
+        let program = Path::new("docker");
+        let (command, args) = docker_command(
+            program,
+            Some("unix:///var/run/docker.sock"),
+            &["builder", "prune"],
+        );
+        assert_eq!(
+            args,
+            vec!["--host", "unix:///var/run/docker.sock", "builder", "prune"]
+        );
+        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        for key in [
+            "DOCKER_CONTEXT",
+            "DOCKER_HOST",
+            "DOCKER_API_VERSION",
+            "BUILDX_BUILDER",
+        ] {
+            assert_eq!(env.get(std::ffi::OsStr::new(key)), Some(&None));
+        }
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("DOCKER_BUILDKIT")),
+            Some(&Some(std::ffi::OsStr::new("0")))
+        );
+    }
+
+    #[test]
     fn docker_sizes() {
         assert_eq!(parse_size("0B"), 0);
         assert_eq!(parse_size("12.5kB"), 12_500);
@@ -843,9 +1204,49 @@ WARNING: something unrelated"#;
         assert!(ok && out.trim() == "hi");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_pipe_cannot_hold_up_the_return() {
+        let result = run(
+            Path::new("/bin/sh"),
+            &["-c", "/bin/sleep 1 &"],
+            Duration::from_millis(100),
+        );
+        assert!(result.is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waits_for_both_output_streams_and_handles_fast_exit() {
+        let deadline = Duration::from_secs(5);
+        for _ in 0..16 {
+            let (ok, out, err) = run(
+                Path::new("/bin/sh"),
+                &["-c", "printf hello; printf warning >&2; exit 2"],
+                deadline,
+            )
+            .unwrap();
+            assert!(!ok);
+            assert_eq!(out, "hello");
+            assert_eq!(err, "warning");
+        }
+        let (ok, out, err) = run(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2",
+            ],
+            deadline,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(out.len(), 131072);
+        assert_eq!(err.len(), 131072);
+    }
+
     #[test]
     fn commands_are_fixed() {
-        let ctx = Context::from_env();
+        let ctx = Context::from_env().unwrap();
         let docker = Path::new("/usr/local/bin/docker");
         let (p, a) = command(&ctx, "docker.volumes", Some(docker)).unwrap();
         assert_eq!(p, docker);

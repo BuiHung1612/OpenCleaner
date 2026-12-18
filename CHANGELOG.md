@@ -2,6 +2,15 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.30
+
+- macOS Space Lens now separates items ready for Trash from blocked items before you confirm. It shows the reason for each blocked item, offers the relevant macOS permission settings when identifiable, and rechecks the file identity before moving it. Full Disk Access is no longer presented as a fix for every failure.
+- The macOS Dashboard can look for rebuildable caches toward a storage goal. You choose when to scan, review the estimated space and select what to clean. The shortlist skips personal files, simulator devices and project checkouts.
+- After moving files to Trash, Undo restores only items from that operation. History can put back a batch, and neither route overwrites an existing file. Moving files to Trash is no longer reported as space already freed.
+- Space Lens, measurements and the read-only MCP server now honor updated exclusions across processes. Duplicate scans respond to cancellation; exclusion checks, batch restores and waiting for developer-tool commands do less repeated work.
+- Docker cleanup checks the local engine and selected object before acting. The macOS installer verifies the official signing identity before replacing files. Windows updates stage the replacement first, and Startup Items records recovery information before changing the registry.
+- Windows Space Lens renders only the rows in view. Native Windows smoke tests now verify navigation in both English and Vietnamese.
+
 ## 0.3.29
 
 - Dashboard: the detail pages have the same Back button as Space Lens (and ⌘[) and show the card's headline under the title. Charts have a readable legend and axis labels, the four cards and the CPU/Memory detail cards share one height, and Top processes became Top apps (Chrome's helpers add up, long names no longer cut off).

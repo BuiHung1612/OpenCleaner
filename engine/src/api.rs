@@ -47,6 +47,9 @@ enum Request {
         #[serde(default)]
         list: bool,
     },
+    /// User-initiated Dashboard preview. Only eligible, same-volume cache roots, never a general scan.
+    #[cfg(target_os = "macos")]
+    GoalScan { target_bytes: u64 },
     /// Windows: asks the app `name` (an exe name, as a rule's `in_use_id`) to close, as
     /// closing its window does, waits up to 10 s for it to go, then scans like `scan` with
     /// `list`. (macOS asks apps to quit itself.)
@@ -75,9 +78,13 @@ enum Request {
     RunUninstaller {
         key: String,
     },
+    /// Space Lens: check the selected objects before asking for confirmation on macOS.
+    TrashCheck {
+        items: Vec<SpacePick>,
+    },
     /// Space Lens: moves the picked paths to the Trash / Recycle Bin (`removed`).
     TrashPaths {
-        paths: Vec<PathBuf>,
+        items: Vec<SpacePick>,
     },
     /// Installer files in Downloads and on the Desktop (`picks`).
     Installers,
@@ -170,7 +177,15 @@ enum Request {
     /// Runs the cleanup commands of the chosen Developer Tools items (`freed`, `ran`, `failures`).
     DevtoolsClean {
         items: Vec<String>,
+        #[serde(default)]
+        docker_target: Option<crate::devtools::DockerTarget>,
     },
+}
+
+#[derive(Deserialize)]
+struct SpacePick {
+    path: PathBuf,
+    trash_token: String,
 }
 
 #[derive(Deserialize)]
@@ -181,11 +196,6 @@ struct Moved {
 
 fn history_limit() -> usize {
     200
-}
-
-fn ctx() -> &'static Context {
-    static CTX: OnceLock<Context> = OnceLock::new();
-    CTX.get_or_init(Context::from_env)
 }
 
 fn rule_set() -> &'static RuleSet {
@@ -216,20 +226,34 @@ fn parse(request: &str) -> Result<Request, Value> {
 
 /// Answers a quick request.
 pub fn call(request: &str) -> Value {
-    match parse(request) {
-        Err(e) => e,
-        Ok(Request::Version) => json!({"ok": true, "version": crate::VERSION}),
-        Ok(Request::Priority { fast }) => {
+    let req = match parse(request) {
+        Ok(Request::Version) => return json!({"ok": true, "version": crate::VERSION}),
+        Ok(req) => req,
+        Err(e) => return e,
+    };
+    let context = match Context::from_env() {
+        Ok(ctx) => ctx,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    // MCP and the UI may be separate long-running processes sharing these settings.
+    let ctx = &context;
+    if let Err(e) = guard::refresh_exclusions(ctx)
+        && !matches!(req, Request::SetExclusions { .. } | Request::Exclusions)
+    {
+        return json!({"ok": false, "error": e});
+    }
+    match req {
+        Request::Priority { fast } => {
             crate::fs::walk::FAST.store(fast, std::sync::atomic::Ordering::Relaxed);
             json!({"ok": true})
         }
-        Ok(Request::Status { skip_trash }) => {
+        Request::Status { skip_trash } => {
             let mut v = serde_json::to_value(status::read(!skip_trash)).unwrap_or(Value::Null);
             v["ok"] = json!(true);
             v
         }
-        Ok(Request::TrashSize) => json!({"ok": true, "trash_size": status::trash_size()}),
-        Ok(Request::Rules) => {
+        Request::TrashSize => json!({"ok": true, "trash_size": status::trash_size()}),
+        Request::Rules => {
             let set = rule_set();
             let groups: Vec<Value> = set
                 .groups
@@ -246,9 +270,9 @@ pub fn call(request: &str) -> Value {
                 .collect();
             json!({"ok": true, "groups": groups})
         }
-        Ok(Request::RunUninstaller { key }) => match apps::run_uninstaller(&key) {
+        Request::RunUninstaller { key } => match apps::run_uninstaller(&key) {
             Ok(name) => {
-                let mut ledger = ledger::Writer::open(ctx());
+                let mut ledger = ledger::Writer::open(ctx);
                 let now = ledger::now();
                 ledger.write(&ledger::Line::Session {
                     id: now,
@@ -263,32 +287,69 @@ pub fn call(request: &str) -> Value {
             }
             Err(e) => json!({"ok": false, "error": e}),
         },
-        Ok(Request::Maintenance) => {
+        Request::Maintenance => {
             json!({"ok": true, "tasks": maintenance::tasks(), "touchid": maintenance::touchid_status()})
         }
-        Ok(Request::Optimize { tasks }) => json!({
+        Request::Optimize { tasks } => json!({
             "ok": true,
             "results": maintenance::run_user(&tasks),
             "admin_script": maintenance::admin_script(&tasks),
         }),
-        Ok(Request::TouchidScript { enable }) => match maintenance::touchid_script(enable) {
+        Request::TouchidScript { enable } => match maintenance::touchid_script(enable) {
             Ok(script) => json!({"ok": true, "script": script}),
             Err(e) => json!({"ok": false, "error": e}),
         },
         // a damaged list: nothing is removed until it is saved again (setting it replaces it)
-        Ok(Request::Exclusions) => match guard::load_exclusions(ctx()) {
+        Request::Exclusions => match guard::load_exclusions(ctx) {
             Ok(paths) => json!({"ok": true, "paths": paths}),
             Err(e) => json!({"ok": false, "error": e, "paths": []}),
         },
-        Ok(Request::SetExclusions { paths }) => match guard::set_exclusions(ctx(), paths) {
-            Ok(()) => json!({"ok": true, "paths": guard::exclusions(ctx())}),
+        Request::SetExclusions { paths } => match guard::set_exclusions(ctx, paths) {
+            Ok(()) => json!({"ok": true, "paths": guard::exclusions(ctx)}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         },
-        Ok(Request::PutBack { items }) => {
+        Request::TrashCheck { items } => {
+            #[cfg(target_os = "macos")]
+            {
+                let mut failures = Vec::new();
+                let mut permission_hints = Vec::new();
+                let mut checked = Vec::with_capacity(items.len());
+                for item in items {
+                    let (reason, hint) =
+                        match guard::check_trash_path_checked(&item.path, &item.trash_token, ctx) {
+                            Err(why) => (Some(why.to_string()), None),
+                            Ok(real) => match crate::trash::trash_preflight(&real) {
+                                Ok(()) => (None, None),
+                                Err(e) => (Some(e.to_string()), crate::trash::permission_hint(&real, &ctx.home, &e)),
+                            },
+                        };
+                    checked.push(json!({
+                        "path": item.path, "trash_token": item.trash_token, "ready": reason.is_none(),
+                        "reason": reason, "permission_area": hint.as_ref().map(|h| h.area)
+                    }));
+                    if let Some(why) = reason {
+                        failures.push(format!("{}: {why}", item.path.display()));
+                    }
+                    permission_hints.extend(hint);
+                }
+                json!({"ok": true, "items": checked, "failures": failures, "permission_hints": permission_hints})
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = items;
+                json!({"ok": false, "error": "Trash preflight is only available on macOS"})
+            }
+        }
+        Request::PutBack { items } => {
+            let stamps = ledger::trashed_stamps(
+                ctx,
+                items.iter().map(|m| (m.from.as_path(), m.to.as_path())),
+            );
             let results: Vec<String> = items
                 .iter()
-                .map(|m| {
-                    let was = match ledger::trashed_stamp(ctx(), &m.from, &m.to) {
+                .zip(stamps)
+                .map(|(m, recorded)| {
+                    let was = match recorded {
                         Ok(s) => s,
                         Err(why) => return why.to_string(),
                     };
@@ -300,61 +361,61 @@ pub fn call(request: &str) -> Value {
                 .collect();
             json!({"ok": true, "results": results})
         }
-        Ok(Request::Hogs) => {
+        Request::Hogs => {
             let mut v = serde_json::to_value(hogs::read()).unwrap_or(Value::Null);
             v["ok"] = json!(true);
             v
         }
-        Ok(Request::QuitProcess {
+        Request::QuitProcess {
             pid,
             started,
             force,
-        }) => match hogs::quit(pid, started, force) {
+        } => match hogs::quit(pid, started, force) {
             Ok(outcome) => json!({"ok": true, "outcome": outcome}),
             Err(e) => json!({"ok": false, "error": e}),
         },
-        Ok(Request::StartupItems) => {
-            json!({"ok": true, "items": crate::startup::list(ctx()), "turned_off": crate::startup::turned_off(ctx())})
+        Request::StartupItems => {
+            json!({"ok": true, "items": crate::startup::list(ctx), "turned_off": crate::startup::turned_off(ctx)})
         }
-        Ok(Request::EnableStartup { path, label }) => {
-            match crate::startup::enable(ctx(), &path, &label) {
+        Request::EnableStartup { path, label } => {
+            match crate::startup::enable(ctx, &path, &label) {
                 Ok(()) => json!({"ok": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
-        Ok(Request::DisableStartup { path, label }) => {
-            match crate::startup::disable(ctx(), &path, &label) {
+        Request::DisableStartup { path, label } => {
+            match crate::startup::disable(ctx, &path, &label) {
                 Ok(()) => json!({"ok": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
-        Ok(Request::Permissions) => {
+        Request::Permissions => {
             #[cfg(target_os = "macos")]
-            let mut v = crate::startup::permissions(ctx());
+            let mut v = crate::startup::permissions(ctx);
             #[cfg(not(target_os = "macos"))]
             let mut v = json!({"grants": [], "needs_full_disk_access": false});
             v["ok"] = json!(true);
             v
         }
-        Ok(Request::Devtools) => {
-            let mut v = serde_json::to_value(crate::devtools::list(ctx())).unwrap_or(Value::Null);
+        Request::Devtools => {
+            let mut v = serde_json::to_value(crate::devtools::list(ctx)).unwrap_or(Value::Null);
             v["ok"] = json!(true);
             v
         }
-        Ok(Request::DevtoolsClean { items }) => {
+        Request::DevtoolsClean { items, docker_target } => {
             let mut v =
-                serde_json::to_value(crate::devtools::clean(ctx(), &items)).unwrap_or(Value::Null);
+                serde_json::to_value(crate::devtools::clean(ctx, &items, docker_target.as_ref())).unwrap_or(Value::Null);
             v["ok"] = json!(true);
             v
         }
-        Ok(Request::History { limit }) => {
-            let mut v = ledger::sessions(ctx(), limit);
+        Request::History { limit } => {
+            let mut v = ledger::sessions(ctx, limit);
             v["ok"] = json!(true);
             v
         }
-        Ok(req) => {
+        req => {
             let mut out = Vec::new();
-            run_request(req, &AtomicBool::new(false), &mut |v| out.push(v));
+            run_request(req, ctx, &AtomicBool::new(false), &mut |v| out.push(v));
             json!({"ok": true, "events": out})
         }
     }
@@ -365,8 +426,15 @@ pub fn run(request: &str, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
     // scans and removals yield the CPU and the disk to whatever the user is doing
     crate::fs::walk::background();
     match parse(request) {
-        Err(e) => emit(e),
-        Ok(req) => run_request(req, cancel, emit),
+        Err(e) => emit(json!({"event": "error", "error": e["error"]})),
+        Ok(Request::Version) => emit(json!({"event": "version", "version": crate::VERSION})),
+        Ok(req) => match Context::from_env() {
+            Ok(ctx) => match guard::refresh_exclusions(&ctx) {
+                Ok(()) => run_request(req, &ctx, cancel, emit),
+                Err(e) => emit(json!({"event": "error", "error": e})),
+            },
+            Err(e) => emit(json!({"event": "error", "error": e})),
+        },
     }
     emit(json!({"event": "done"}));
 }
@@ -394,7 +462,7 @@ fn quit_app(name: &str) {
     }
 }
 
-fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
+fn run_request(req: Request, ctx: &Context, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
     match req {
         Request::Version => emit(json!({"event": "version", "version": crate::VERSION})),
         Request::Priority { fast } => {
@@ -419,9 +487,13 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                 one_volume: !all_volumes,
                 ..Default::default()
             };
+            let policy = match guard::ScanExclusions::load(ctx) {
+                Ok(policy) => policy,
+                Err(e) => { emit(json!({"event":"error","error":e})); return; }
+            };
             let links = size::Links::default();
             for path in paths {
-                match size::measure_with(&path, &opts, &links, cancel) {
+                match size::measure_filtered(&path, &opts, &links, cancel, &policy) {
                     Ok(r) => emit(json!({"event": "size", "path": path, "report": r})),
                     Err(e) => emit(json!({"event": "size", "path": path, "error": e.to_string()})),
                 }
@@ -432,6 +504,7 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
         | Request::Exclusions
         | Request::SetExclusions { .. }
         | Request::PutBack { .. }
+        | Request::TrashCheck { .. }
         | Request::Maintenance
         | Request::RunUninstaller { .. }
         | Request::Optimize { .. }
@@ -445,52 +518,55 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
         | Request::Devtools
         | Request::DevtoolsClean { .. } => emit(json!({"event": "error", "error": "use call"})),
         Request::Apps => {
-            let list = apps::list(ctx(), &procs::Running::snapshot());
+            let list = apps::list(ctx, &procs::Running::snapshot());
             emit(json!({"event": "apps", "apps": list}));
             let paths: Vec<PathBuf> = list.iter().map(|a| a.path.clone()).collect();
             let mut progress =
                 |sizes: &[u64]| emit(json!({"event": "sizes", "sizes": sizes, "final": false}));
-            let sizes = apps::sizes(ctx(), &paths, cancel, &mut progress);
+            let sizes = apps::sizes(ctx, &paths, cancel, &mut progress);
             emit(json!({"event": "sizes", "sizes": sizes, "final": true}));
         }
         Request::UninstallPlan { paths } => {
             let running = procs::Running::snapshot();
-            let known = apps::list(ctx(), &running);
+            let known = apps::list(ctx, &running);
             let mut all = Vec::new();
             for path in &paths {
                 match known.iter().find(|a| a.path == *path) {
                     Some(app) => {
-                        all.extend(apps::uninstall_plan(app, &known, &paths, ctx(), cancel))
+                        all.extend(apps::uninstall_plan(app, &known, &paths, ctx, cancel))
                     }
                     None => emit(
                         json!({"event": "error", "path": path, "error": "not an installed app OpenCleaner can remove"}),
                     ),
                 }
             }
-            emit_value("picks", &picks::store("uninstall", all, ctx()), emit);
+            emit_value("picks", &picks::store("uninstall", all, ctx), emit);
         }
         Request::Slim => {
             #[cfg(target_os = "macos")]
             let found = crate::slim::candidates(
-                &apps::list(ctx(), &procs::Running::snapshot()),
-                &ledger::slim_refusals(ctx()),
+                &apps::list(ctx, &procs::Running::snapshot()),
+                &ledger::slim_refusals(ctx),
             );
             #[cfg(not(target_os = "macos"))]
             let found = Vec::new();
-            emit_value("picks", &picks::store("slim", found, ctx()), emit);
+            emit_value("picks", &picks::store("slim", found, ctx), emit);
         }
-        Request::TrashPaths { paths } => {
-            let mut ledger = ledger::Writer::open(ctx());
+        Request::TrashPaths { items } => {
+            let mut ledger = ledger::Writer::open(ctx);
             let session = ledger::now();
             let mut removed = 0;
             let mut failed = Vec::new();
-            for p in &paths {
+            let mut permission_hints = Vec::new();
+            let mut undo = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let p = &item.path;
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 // Space Lens moves what the user points at, but never from or holding an
                 // excluded folder, checked where the item really is
-                let (p, result) = match guard::check_trash_path(p, ctx()) {
+                let (p, result) = match guard::check_trash_path_checked(p, &item.trash_token, ctx) {
                     Ok(real) => {
                         let r = crate::trash::move_to_trash(&real);
                         (real, r)
@@ -504,10 +580,13 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                     }
                     Err(e) => {
                         failed.push(format!("{}: {e}", p.display()));
+                        if let Some(hint) = crate::trash::permission_hint(&p, &ctx.home, &e) {
+                            permission_hints.push(hint);
+                        }
                         ("failed", Some(e.to_string()), None)
                     }
                 };
-                ledger.write(&ledger::Line::Item {
+                if let Some(receipt) = ledger.write_with_undo(&ledger::Line::Item {
                     session,
                     rule: "space_lens".into(),
                     path: p,
@@ -516,7 +595,10 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                     reason,
                     stamp: trashed.as_deref().and_then(guard::stamp),
                     trashed,
-                });
+                }, ledger::Retained::default()) {
+                    undo.push(receipt);
+                }
+                emit(json!({"event": "trash_progress", "processed": index + 1, "removed": removed}));
             }
             ledger.write(&ledger::Line::Session {
                 id: session,
@@ -528,28 +610,29 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                 failed: failed.len() as u64,
             });
             emit(
-                json!({"event": "removed", "removed": removed, "failed": failed.len(), "failures": failed}),
+                json!({"event": "removed", "removed": removed, "failed": failed.len(), "failures": failed,
+                    "permission_hints": permission_hints, "undo": undo}),
             );
         }
         Request::LargeOld { min_mib, days } => {
-            let found = crate::files::large_old(ctx(), min_mib, days, cancel);
-            emit_value("picks", &picks::store("large_old", found, ctx()), emit);
+            let found = crate::files::large_old(ctx, min_mib, days, cancel);
+            emit_value("picks", &picks::store("large_old", found, ctx), emit);
         }
         Request::Duplicates { min_mib } => {
-            let found = crate::files::duplicates(ctx(), min_mib, cancel);
-            emit_value("picks", &picks::store("duplicates", found, ctx()), emit);
+            let found = crate::files::duplicates(ctx, min_mib, cancel);
+            emit_value("picks", &picks::store("duplicates", found, ctx), emit);
         }
         Request::Installers => {
-            let found = finders::installers(ctx());
-            emit_value("picks", &picks::store("installers", found, ctx()), emit);
+            let found = finders::installers(ctx);
+            emit_value("picks", &picks::store("installers", found, ctx), emit);
         }
         Request::HomeItems => {
-            let found = crate::dotfiles::home_items(ctx(), cancel);
-            emit_value("picks", &picks::store("home_items", found, ctx()), emit);
+            let found = crate::dotfiles::home_items(ctx, cancel);
+            emit_value("picks", &picks::store("home_items", found, ctx), emit);
         }
         Request::Projects { roots } => {
-            let found = finders::projects(ctx(), &roots, cancel);
-            emit_value("picks", &picks::store("projects", found, ctx()), emit);
+            let found = finders::projects(ctx, &roots, cancel);
+            emit_value("picks", &picks::store("projects", found, ctx), emit);
         }
         Request::Remove { plan, items, parts } => {
             let mut progress = |o: &picks::Outcome, total: u64| {
@@ -558,14 +641,27 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                 v["total"] = json!(total);
                 emit(v);
             };
-            match picks::execute(ctx(), plan, &items, &parts, cancel, &mut progress) {
-                Ok(outcome) => emit_value("removed", &outcome, emit),
+            match picks::execute(ctx, plan, &items, &parts, cancel, &mut progress) {
+                Ok(outcome) => {
+                    let mut v = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+                    v["event"] = json!("removed");
+                    v["undo"] = json!(outcome.undo);
+                    emit(v);
+                }
                 Err(e) => emit(json!({"event": "removed", "error": e})),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Request::GoalScan { target_bytes } => {
+            let running = procs::Running::snapshot();
+            match clean::goal::scan(ctx, rule_set(), &running, target_bytes, cancel) {
+                Ok(plan) => emit_value("goal_plan", &plan, emit),
+                Err(error) => emit(json!({"event": "error", "error": error})),
             }
         }
         Request::QuitAndScan { name } => {
             quit_app(&name);
-            run_request(Request::Scan { list: true }, cancel, emit);
+            run_request(Request::Scan { list: true }, ctx, cancel, emit);
         }
         Request::Scan { list } => {
             let t = std::time::Instant::now();
@@ -574,7 +670,7 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                 eprintln!("scan: running apps in {:?}", t.elapsed());
             }
             let mut progress = |p: &clean::PlanSummary| emit_value("progress", p, &mut *emit);
-            let plan = clean::scan_with(ctx(), rule_set(), &running, list, cancel, &mut progress);
+            let plan = clean::scan_with(ctx, rule_set(), &running, list, cancel, &mut progress);
             emit_value("plan", &plan, emit);
         }
         Request::Clean {
@@ -589,17 +685,18 @@ fn run_request(req: Request, cancel: &AtomicBool, emit: &mut dyn FnMut(Value)) {
                 v["total"] = json!(total);
                 emit(v);
             };
-            match clean::execute(ctx(), plan, &rules, &skip, &parts, cancel, &mut progress) {
+            match clean::execute(ctx, plan, &rules, &skip, &parts, cancel, &mut progress) {
                 Ok(outcome) => emit_value("cleaned", &outcome, emit),
                 Err(e) => emit(json!({"event": "cleaned", "error": e})),
             }
         }
         Request::Space { path } => {
             let mut progress = |l: &space::Listing| emit_listing("progress", l, &mut *emit);
-            let result = match &path {
-                Some(p) => space::list(p, Some(&ctx().data_dir), cancel, &mut progress),
-                None => space::overview(Some(&ctx().data_dir), cancel, &mut progress),
-            };
+            let result = guard::ScanExclusions::load(ctx).map_err(std::io::Error::other)
+                .and_then(|policy| match &path {
+                    Some(p) => space::list_filtered(p, Some(&ctx.data_dir), cancel, &mut progress, &policy),
+                    None => space::overview_filtered(Some(&ctx.data_dir), cancel, &mut progress, &policy),
+                });
             match result {
                 Ok(l) => emit_listing("space", &l, emit),
                 Err(e) => emit(json!({"event": "space", "path": path, "error": e.to_string()})),

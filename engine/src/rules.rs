@@ -150,13 +150,16 @@ pub fn expand(pattern: &str, ctx: &Context) -> Vec<PathBuf> {
     } else {
         return Vec::new();
     };
+    let Ok(policy) = crate::guard::ScanExclusions::load(ctx) else { return Vec::new(); };
+    if !is_clean_path(&base) || base.parent().is_none() { return Vec::new(); }
     let parts: Vec<&str> = rest.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
     let mut found = Vec::new();
-    descend(&base, &parts, &mut found);
+    descend(&base, &parts, &mut found, &policy);
     found
 }
 
-fn descend(dir: &Path, parts: &[&str], found: &mut Vec<PathBuf>) {
+fn descend(dir: &Path, parts: &[&str], found: &mut Vec<PathBuf>, policy: &crate::guard::ScanExclusions) {
+    if policy.blocks_root(dir) { return; }
     let Some((part, rest)) = parts.split_first() else {
         found.push(dir.to_path_buf());
         return;
@@ -178,6 +181,7 @@ fn descend(dir: &Path, parts: &[&str], found: &mut Vec<PathBuf>) {
         next.push(dir.join(part));
     }
     for p in next {
+        if policy.blocks_root(&p) { continue; }
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
@@ -185,7 +189,7 @@ fn descend(dir: &Path, parts: &[&str], found: &mut Vec<PathBuf>) {
             continue;
         }
         if rest.is_empty() || meta.is_dir() {
-            descend(&p, rest, found);
+            descend(&p, rest, found, policy);
         }
     }
 }

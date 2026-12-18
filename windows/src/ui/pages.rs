@@ -4,6 +4,8 @@
 
 use super::gfx::{Align, Canvas, Fonts, R, WHITE, amber, argb, backdrop, dim, ease_out, fg, hex, light, mint, motion, spring};
 use super::auto;
+use crate::space_rows::{self, Control as SpaceControl, Snapshot as SpaceSnapshot};
+use std::rc::Rc;
 use super::jobs::{self, Job};
 use super::{confirm, dash_timer, invalidate, reveal, style_frame, timers};
 use serde_json::{Value, json};
@@ -213,7 +215,7 @@ pub enum Action {
     SpaceBack,
     SpaceStartOver,
     SpaceRefresh,
-    SpaceToggle(String),
+    SpaceToggle(usize, String, String),
     SpaceRemove,
     Reveal(String),
     JunkScan,
@@ -287,7 +289,7 @@ impl Action {
                 | Action::PickToggle(..)
                 | Action::PickPart(..)
                 | Action::AppToggle(_)
-                | Action::SpaceToggle(_)
+                | Action::SpaceToggle(..)
                 | Action::FastToggle
                 | Action::FocusRefreshToggle
                 | Action::AutoCleanToggle
@@ -317,14 +319,49 @@ struct Dash {
 struct Space {
     /// folders opened; None is the startup-drive overview
     stack: Vec<Option<String>>,
-    listings: HashMap<String, Value>,
+    listings: HashMap<String, Rc<SpaceSnapshot>>,
     job: Option<(String, Job)>,
-    selected: HashSet<String>,
+    selected: HashMap<String, String>,
+    selected_bytes: u64,
+    /// Replace only the visible list's paint registrations with the logical sequence for keyboard travel.
+    focus_span: Option<std::ops::Range<usize>>,
+    row_focus: Option<SpaceControl>,
     remove_job: Option<Job>,
     error: Option<String>,
     scroll: f32,
     /// the folder whose bubbles last popped in, and when
     shown: Option<(String, Instant)>,
+}
+
+impl Space {
+    fn listing(&self) -> Option<&Rc<SpaceSnapshot>> {
+        self.listings.get(self.stack.last()?.as_deref().unwrap_or(""))
+    }
+
+    fn can_toggle(&self) -> bool {
+        self.remove_job.is_none() && self.stack.last().is_some_and(|path|
+            self.job.as_ref().is_none_or(|(key, _)| key != path.as_deref().unwrap_or("")))
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.selected_bytes = 0;
+        self.row_focus = None;
+    }
+}
+
+fn row_action(rows: &SpaceSnapshot, target: SpaceControl) -> Option<Action> {
+    let entry = rows.rows.get(target.row)?;
+    if !target.visit {
+        let token = entry.token.as_ref()?;
+        Some(Action::SpaceToggle(target.row, entry.path.clone(), token.clone()))
+    } else if entry.dir {
+        Some(Action::SpaceOpen(Some(entry.path.clone())))
+    } else if !entry.rest {
+        Some(Action::Reveal(entry.path.clone()))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -819,6 +856,7 @@ impl State {
         style_frame(self.hwnd, self.module.palette().0);
         self.retitle();
         // keep the focus on the sidebar after choosing a page from it with the keyboard
+        self.space.row_focus = None;
         self.focus = self.focus.take().filter(|f| matches!(f, Action::Go(_)));
         self.update_timers();
     }
@@ -842,6 +880,8 @@ impl State {
             VK_UP => self.move_focus(-1, false),
             VK_DOWN => self.move_focus(1, false),
             VK_SPACE => self.focused(),
+            // A refreshed/reordered row is not the same target. Never turn Enter on it into Remove.
+            VK_RETURN if self.module == Module::SpaceLens && self.space.row_focus.is_some() => self.focused(),
             VK_RETURN => self.focused().or_else(|| self.default_action.clone()),
             _ => None,
         }
@@ -862,22 +902,23 @@ impl State {
 
     /// The control in focus, if this paint still shows it.
     fn focused(&self) -> Option<Action> {
+        if self.module == Module::SpaceLens && let Some(target) = self.space.row_focus {
+            if !target.visit && !self.space.can_toggle() { return None; }
+            let action = row_action(self.space.listing()?, target)?;
+            return (Some(&action) == self.focus.as_ref()).then_some(action);
+        }
         self.focus.clone().filter(|f| self.focusables.iter().any(|(_, _, a)| a == f))
     }
 
     /// Moves the focus to the next or previous control (`all`, wrapping) or tick box, and
     /// scrolls it into view.
     fn move_focus(&mut self, by: isize, all: bool) -> Option<Action> {
+        if self.module == Module::SpaceLens && let Some(span) = self.space.focus_span.clone() {
+            return self.move_space_focus(by, all, span);
+        }
         let list: Vec<&(R, Option<R>, Action)> = self.focusables.iter().filter(|(_, _, a)| all || a.toggles()).collect();
-        let n = list.len();
-        let last = n.checked_sub(1)?;
         let at = self.focus.as_ref().and_then(|f| list.iter().position(|(_, _, a)| a == f));
-        let next = match at {
-            None if by < 0 && all => last,
-            None => 0,
-            Some(i) if all => (i as isize + by).rem_euclid(n as isize) as usize,
-            Some(i) => i.saturating_add_signed(by).min(last),
-        };
+        let next = space_rows::next_index(at, list.len(), by, all)?;
         let (r, clip, a) = list[next].clone();
         self.focus = Some(a);
         if clip.is_some()
@@ -887,6 +928,43 @@ impl State {
                 self.scroll_by(r.y - view.y - 4.0);
             } else if r.bottom() > view.bottom() {
                 self.scroll_by(r.bottom() - view.bottom() + 4.0);
+            }
+        }
+        None
+    }
+
+    /// Hidden rows have no rectangles or allocated Actions. Their logical controls live in
+    /// the snapshot so Tab and arrows can still move past the last painted row.
+    fn move_space_focus(&mut self, by: isize, all: bool, span: std::ops::Range<usize>) -> Option<Action> {
+        let snapshot = self.space.listing()?;
+        let rows = snapshot.controls(all, self.space.can_toggle());
+        let outside = |part: &[(R, Option<R>, Action)]| part.iter()
+            .filter(|(_, _, a)| all || a.toggles()).map(|(_, _, a)| a.clone()).collect::<Vec<_>>();
+        let before = outside(&self.focusables[..span.start]);
+        let after = outside(&self.focusables[span.end..]);
+        let row_end = before.len() + rows.len();
+        let at = if let Some(target) = self.space.row_focus {
+            rows.binary_search(&target).ok().filter(|_| row_action(snapshot, target) == self.focus)
+                .map(|i| before.len() + i)
+        } else {
+            self.focus.as_ref().and_then(|f| before.iter().position(|a| a == f)
+                .or_else(|| after.iter().position(|a| a == f).map(|i| row_end + i)))
+        };
+        let next = space_rows::next_index(at, row_end + after.len(), by, all)?;
+        if next < before.len() || next >= row_end {
+            self.space.row_focus = None;
+            self.focus = Some(if next < before.len() { before[next].clone() } else { after[next - row_end].clone() });
+        } else {
+            let target = rows[next - before.len()];
+            self.focus = row_action(snapshot, target);
+            self.space.row_focus = Some(target);
+            if let Some((view, _)) = self.view {
+                let y = target.row as f32 * space_rows::STRIDE - self.space.scroll;
+                if y < 0.0 {
+                    self.scroll_by(y - 4.0);
+                } else if y + space_rows::ROW_HEIGHT > view.h {
+                    self.scroll_by(y + space_rows::ROW_HEIGHT - view.h + 4.0);
+                }
             }
         }
         None
@@ -918,6 +996,10 @@ impl State {
         let reply = jobs::call(json!({"op": "set_exclusions", "paths": paths}));
         if reply["ok"] == json!(true) {
             self.set_exclusions(&reply);
+            if let Some((_, job)) = self.space.job.take() { job.cancel(); }
+            self.space.listings.clear();
+            self.space.clear_selection();
+            self.space.stack.clear();
         } else {
             self.exclusions_error = Some(reply["error"].as_str().unwrap_or("Could not save the excluded folders.").to_string());
         }
@@ -994,12 +1076,21 @@ impl State {
             }
         } else if self.space.job.as_ref().is_some_and(|(_, j)| j.id == job) {
             let key = self.space.job.as_ref().map(|(k, _)| k.clone()).unwrap_or_default();
+            let current = self.space.stack.last().is_some_and(|p| p.as_deref().unwrap_or("") == key);
             match kind.as_str() {
-                "progress" | "space" => {
+                "progress" | "space" | "error" => {
                     if let Some(err) = e["error"].as_str() {
-                        self.space.error = Some(err.into());
-                    } else {
-                        self.space.listings.insert(key, e);
+                        self.space.listings.remove(&key);
+                        if current {
+                            self.space.error = Some(err.into());
+                            self.space.clear_selection();
+                        }
+                    } else if kind != "error" {
+                        let snapshot = Rc::new(SpaceSnapshot::new(e));
+                        if current && kind == "space" {
+                            self.space.selected_bytes = snapshot.retain_selected(&mut self.space.selected);
+                        }
+                        self.space.listings.insert(key, snapshot);
                     }
                 }
                 "done" => self.space.job = None,
@@ -1013,7 +1104,7 @@ impl State {
             if kind == "done" {
                 self.space.remove_job = None;
                 self.space.listings.clear();
-                self.space.selected.clear();
+                self.space.clear_selection();
                 let current = self.space.stack.last().cloned().flatten();
                 self.space_load(current);
             }
@@ -1139,6 +1230,7 @@ impl State {
         self.hits.clear();
         self.view = None;
         self.focusables.clear();
+        self.space.focus_span = None;
         self.default_action = None;
         self.spins.clear();
         // the backdrop (gradient, blobs, sidebar glass) is already there: `draw_backdrop`
@@ -1336,7 +1428,7 @@ impl State {
     }
 
     /// How far a removal is: a bar over the items, the one being removed now, bytes freed.
-    fn removal_progress(&self, c: &mut Canvas, r: R, p: &Value) {
+    fn removal_progress(&self, c: &mut Canvas, r: R, p: &Value, trash: bool) {
         let done: f64 = ["removed", "skipped", "failed"].iter().filter_map(|k| p[*k].as_f64()).sum();
         let total = p["total"].as_f64().unwrap_or(1.0).max(1.0);
         let bar = R::new(r.x, r.y, r.w, 6.0);
@@ -1347,7 +1439,8 @@ impl State {
             let name = std::path::Path::new(current).file_name().map_or(current.into(), |n| n.to_string_lossy());
             c.text(R::new(line.x, line.y, line.w * 0.6, line.h), &format!("Removing {name}"), 12.0, false, dim(), Align::Left);
         }
-        let count = format!("{done:.0} of {total:.0} · {} freed", bytes(p["bytes"].as_f64()));
+        let count = if trash { format!("{done:.0} of {total:.0}") }
+            else { format!("{done:.0} of {total:.0} · {} freed", bytes(p["bytes"].as_f64())) };
         c.text(R::new(line.x + line.w * 0.6, line.y, line.w * 0.4, line.h), &count, 12.0, false, dim(), Align::Right);
     }
 
@@ -1541,11 +1634,11 @@ impl State {
                 let o = o.clone();
                 let y = self.header(c, page.inset(18.0, 0.0), Module::Junk, self.junk.phase, &title, &status);
                 if self.junk.phase == Phase::Done {
-                    self.outcome_panel(c, R::new(page.x + 18.0, y, page.w - 36.0, 120.0), &o);
+                    self.outcome_panel(c, R::new(page.x + 18.0, y, page.w - 36.0, 120.0), &o, false);
                     self.pill_right(c, cx - 90.0, bar_y, "Start Over", Action::JunkReset);
                     self.big_button(c, cx, bar_y, "Scan", false, Some(Action::JunkScan));
                 } else {
-                    self.removal_progress(c, R::new(page.x + 18.0, y, page.w - 36.0, 40.0), &o);
+                    self.removal_progress(c, R::new(page.x + 18.0, y, page.w - 36.0, 40.0), &o, false);
                     self.big_button(c, cx, bar_y, "", true, None);
                 }
             }
@@ -1698,14 +1791,17 @@ impl State {
             .sum()
     }
 
-    fn outcome_panel(&self, c: &mut Canvas, r: R, o: &Value) {
+    fn outcome_panel(&self, c: &mut Canvas, r: R, o: &Value, trash: bool) {
         c.glass(r, 20.0);
         let mut y = r.y + 18.0;
         if let Some(e) = o["error"].as_str() {
             c.text(R::new(r.x + 20.0, y, r.w - 40.0, 22.0), e, 15.0, true, amber(), Align::Left);
             y += 26.0;
         }
-        let line = format!("{} items removed, {} freed", o["removed"].as_u64().unwrap_or(0), bytes(o["bytes"].as_f64()));
+        let removed = o["removed"].as_u64().unwrap_or(0);
+        let line = if trash {
+            format!("{removed} items moved to the Recycle Bin ({}).", bytes(Some(o["trashed_bytes"].as_f64().unwrap_or(0.0))))
+        } else { format!("{removed} items removed, {} freed", bytes(o["bytes"].as_f64())) };
         c.text(R::new(r.x + 20.0, y, r.w - 40.0, 22.0), &line, 15.0, true, fg(), Align::Left);
         y += 26.0;
         if o["skipped"].as_u64().unwrap_or(0) > 0 {
@@ -1748,7 +1844,7 @@ impl State {
                 let progress = p.progress.clone();
                 let mut y = self.header(c, page.inset(18.0, 0.0), m, phase, &title, &status);
                 if !review {
-                    self.removal_progress(c, R::new(page.x + 18.0, y, page.w - 36.0, 40.0), &progress);
+                    self.removal_progress(c, R::new(page.x + 18.0, y, page.w - 36.0, 40.0), &progress, m.trashes());
                     y += 44.0;
                 } else if count > 0 {
                     y += self.pick_chips(c, R::new(page.x + 18.0, y, page.w - 36.0, 0.0), m);
@@ -1767,9 +1863,11 @@ impl State {
             }
             Phase::Done => {
                 let o = self.pick(m).outcome.clone();
-                let status = format!("Done: {} freed", bytes(o["bytes"].as_f64()));
+                let status = if m.trashes() {
+                    format!("{} items moved to the Recycle Bin.", o["removed"].as_u64().unwrap_or(0))
+                } else { format!("Done: {} freed", bytes(o["bytes"].as_f64())) };
                 let y = self.header(c, page.inset(18.0, 0.0), m, phase, &title, &status);
-                self.outcome_panel(c, R::new(page.x + 18.0, y, page.w - 36.0, 120.0), &o);
+                self.outcome_panel(c, R::new(page.x + 18.0, y, page.w - 36.0, 120.0), &o, m.trashes());
                 self.pill_right(c, cx - 90.0, bar_y, "Start Over", Action::PickReset(m));
                 self.big_button(c, cx, bar_y, "Scan", false, Some(Action::PickFind(m)));
             }
@@ -2011,76 +2109,64 @@ impl State {
             }
             return;
         };
-        let entries: Vec<Value> = listing["entries"].as_array().cloned().unwrap_or_default();
         let list_r = R::new(body.x, body.y, 420.0_f32.min(body.w * 0.48), body.h);
+        let view = list_r.inset(8.0, 8.0);
+        let height = listing.rows.len() as f32 * space_rows::STRIDE;
+        self.space.scroll = self.space.scroll.clamp(0.0, (height - view.h).max(0.0));
         let scroll = self.space.scroll;
         let live = self.space.job.as_ref().is_some_and(|(jk, _)| *jk == k);
-        self.scroll_panel(c, list_r, scroll, |st, c, mut yy| {
-            let start = yy;
-            for e in &entries {
-                let path = e["path"].as_str().unwrap_or("").to_string();
-                let selectable = e["selectable"] == true && !live;
-                let on = st.space.selected.contains(&path);
-                let row = R::new(list_r.x + 8.0, yy, list_r.w - 16.0, 46.0);
+        let toggles = self.space.can_toggle();
+        let focus_start = self.focusables.len();
+        self.scroll_panel(c, list_r, scroll, |st, c, top| {
+            for i in space_rows::visible_rows(scroll, view.h, listing.rows.len()) {
+                let e = &listing.rows[i];
+                let on = e.token.as_ref().is_some_and(|t| st.space.selected.get(&e.path) == Some(t));
+                let row = R::new(list_r.x + 8.0, top + i as f32 * space_rows::STRIDE, list_r.w - 16.0, space_rows::ROW_HEIGHT);
                 if on || st.hot(row) {
                     c.rounded(row, 12.0, Some(argb(fg(), if on { 31 } else { 16 })), None);
                 }
-                if selectable {
+                if toggles && let Some(action) = row_action(&listing, SpaceControl { row: i, visit: false }) {
                     st.checkbox(c, row.x + 10.0, row.y + 23.0, on, true);
-                    st.hit(R::new(row.x, row.y, 34.0, row.h), Action::SpaceToggle(path.clone()));
+                    st.hit(R::new(row.x, row.y, 34.0, row.h), action);
                 }
-                let is_dir = e["is_dir"] == true;
-                c.icon(R::new(row.x + 36.0, row.y, 26.0, row.h), if is_dir { FOLDER } else { FILE }, 17.0, fg());
-                let rest = e["rest"] == true;
-                let name = if rest { format!("{} smaller files", e["files"].as_u64().unwrap_or(0)) } else { e["name"].as_str().unwrap_or("?").to_string() };
-                c.text(R::new(row.x + 68.0, row.y + 4.0, row.w - 190.0, 20.0), &name, 14.0, true, fg(), Align::Left);
-                if e["scan_status"] == "partial" {
+                c.icon(R::new(row.x + 36.0, row.y, 26.0, row.h), if e.dir { FOLDER } else { FILE }, 17.0, fg());
+                c.text(R::new(row.x + 68.0, row.y + 4.0, row.w - 190.0, 20.0), &e.name, 14.0, true, fg(), Align::Left);
+                if e.partial {
                     c.text(R::new(row.x + 68.0, row.y + 24.0, row.w - 190.0, 18.0), "Partly measured", 12.0, false, dim(), Align::Left);
                 }
-                c.text(R::new(row.right() - 130.0, row.y, 96.0, row.h), &bytes(e["size"].as_f64()), 14.0, false, fg(), Align::Right);
-                if is_dir {
+                c.text(R::new(row.right() - 130.0, row.y, 96.0, row.h), &bytes(Some(e.size as f64)), 14.0, false, fg(), Align::Right);
+                if e.dir {
                     c.icon(R::new(row.right() - 30.0, row.y, 24.0, row.h), CHEVRON, 11.0, dim());
-                    if row.intersects(&list_r) {
-                        st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), Action::SpaceOpen(Some(path.clone())));
-                    }
-                } else if !rest && row.intersects(&list_r) {
-                    st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), Action::Reveal(path.clone()));
                 }
-                yy += 50.0;
+                if let Some(action) = row_action(&listing, SpaceControl { row: i, visit: true }) {
+                    st.hit(R::new(row.x + 34.0, row.y, row.w - 34.0, row.h), action);
+                }
             }
-            yy - start
+            height
         });
+        self.space.focus_span = Some(focus_start..self.focusables.len());
         let chart = R::new(list_r.right() + 24.0, body.y, body.right() - list_r.right() - 24.0, body.h);
-        let key = self.space.stack.last().cloned().flatten().unwrap_or_default();
-        self.draw_bubbles(c, chart, &entries, &key);
+        self.draw_bubbles(c, chart, &listing, &k);
         if live {
             c.text(R::new(chart.x, chart.bottom() - 24.0, chart.w, 20.0), "Measuring… sizes keep growing until the scan finishes.", 12.0, false, dim(), Align::Center);
         }
 
         // bottom: drive usage left, Remove centre, selected size right
-        let selected_bytes: f64 = entries.iter().filter(|e| e["path"].as_str().is_some_and(|p| self.space.selected.contains(p))).filter_map(|e| e["size"].as_f64()).sum();
         if !self.space.selected.is_empty() {
             let busy = self.space.remove_job.is_some();
-            self.big_button(c, cx, bar_y, "Remove", busy, Some(Action::SpaceRemove));
-            c.text(R::new(cx + 90.0, bar_y - 15.0, 200.0, 30.0), &bytes(Some(selected_bytes)), 17.0, true, fg(), Align::Left);
+            let action = self.space.job.is_none().then_some(Action::SpaceRemove);
+            self.big_button(c, cx, bar_y, "Remove", busy, action);
+            c.text(R::new(cx + 90.0, bar_y - 15.0, 200.0, 30.0), &bytes(Some(self.space.selected_bytes as f64)), 17.0, true, fg(), Align::Left);
         }
         if let Some(e) = &self.space.error {
             c.text(R::new(page.x + 18.0, bar_y - 12.0, cx - page.x - 120.0, 24.0), e, 13.0, false, amber(), Align::Left);
         }
     }
 
-    fn draw_bubbles(&mut self, c: &mut Canvas, r: R, entries: &[Value], key: &str) {
-        let sized: Vec<&Value> = entries.iter().filter(|e| e["size"].as_f64().unwrap_or(0.0) > 0.0).collect();
-        let total: f64 = sized.iter().filter_map(|e| e["size"].as_f64()).sum();
-        if total <= 0.0 {
+    fn draw_bubbles(&mut self, c: &mut Canvas, r: R, snapshot: &SpaceSnapshot, key: &str) {
+        let sizes = &snapshot.bubble_sizes;
+        if sizes.is_empty() {
             return;
-        }
-        // the 14 biggest that are at least 1.5% each, the rest as one "Others" bubble
-        let big: Vec<&Value> = sized.iter().take(14).filter(|e| e["size"].as_f64().unwrap_or(0.0) >= total * 0.015).copied().collect();
-        let mut sizes: Vec<f64> = big.iter().filter_map(|e| e["size"].as_f64()).collect();
-        let rest = total - sizes.iter().sum::<f64>();
-        if rest >= total * 0.015 {
-            sizes.push(rest);
         }
         // a folder shown for the first time: the bubbles pop in one after another
         if self.space.shown.as_ref().is_none_or(|(k, _)| k != key) {
@@ -2094,9 +2180,10 @@ impl State {
         c.ball(cx, cy, disc, WHITE, if light() { 90 } else { 41 }, if light() { 40 } else { 8 });
         c.circle(cx, cy, disc, None, Some((argb(fg(), 50), 1.0)));
         let tints = [0x5EE6D0, 0x4FC3F7, 0x7C9CFF, 0xB388FF, 0x64B5F6];
-        for (rank, (i, bx, by, br)) in pack(&sizes, side / 2.0 * 0.9).into_iter().enumerate() {
-            let (x, y) = (cx + bx, cy + by);
-            let entry = big.get(i);
+        let scale = side / 2.0 * 0.9;
+        for (rank, &(i, bx, by, br)) in snapshot.bubbles.iter().enumerate() {
+            let (x, y, br) = (cx + bx * scale, cy + by * scale, br * scale);
+            let entry = snapshot.bubble_rows.get(i).map(|&row| &snapshot.rows[row]);
             let tint = if entry.is_some() { tints[rank % tints.len()] } else { fg() };
             let hit = R::new(x - br, y - br, 2.0 * br, 2.0 * br);
             let hot = self.hot(hit);
@@ -2109,11 +2196,11 @@ impl State {
             }
             c.ball(x, y, rr, tint, if hot { 140 } else { 97 }, if hot { 77 } else { 41 });
             c.circle(x, y, rr, None, Some((argb(WHITE, if hot { 153 } else { 77 }), 1.0)));
-            let name = entry.and_then(|e| e["name"].as_str()).unwrap_or("Others");
+            let name = entry.map(|e| e.name.as_str()).unwrap_or("Others");
             // like the Mac: what it is (folder, file, the rest) on every bubble big enough,
             // with its name and size on the larger ones
             let glyph = match entry {
-                Some(e) if e["is_dir"] == true => FOLDER,
+                Some(e) if e.dir => FOLDER,
                 Some(_) => FILE,
                 None => '\u{E712}',
             };
@@ -2128,10 +2215,9 @@ impl State {
                 }
             }
             if let Some(e) = entry
-                && e["is_dir"] == true
-                && let Some(p) = e["path"].as_str()
+                && e.dir
             {
-                self.hit(hit, Action::SpaceOpen(Some(p.to_string())));
+                self.hit(hit, Action::SpaceOpen(Some(e.path.clone())));
             }
         }
     }
@@ -2332,7 +2418,10 @@ impl State {
                 };
                 c.text(R::new(panel.x + 20.0, yy + 4.0, panel.w * 0.6, 20.0), &title, 14.0, true, fg(), Align::Left);
                 c.text(R::new(panel.x + 20.0, yy + 24.0, panel.w * 0.6, 18.0), &when(s["started_unix"].as_u64().unwrap_or(0)), 12.0, false, dim(), Align::Left);
-                let right = format!("{} items · {}", s["items"].as_u64().unwrap_or(0), bytes(s["bytes"].as_f64()));
+                let items = s["items"].as_u64().unwrap_or(0);
+                let right = if let Some(moved) = s["trashed_bytes"].as_f64().filter(|n| *n > 0.0) {
+                    format!("{items} items moved to the Recycle Bin ({}).", bytes(Some(moved)))
+                } else { format!("{items} items · {}", bytes(s["bytes"].as_f64())) };
                 c.text(R::new(panel.x + panel.w * 0.5, yy, panel.w * 0.5 - 20.0, 46.0), &right, 14.0, false, fg(), Align::Right);
                 yy += 50.0;
             }
@@ -2616,7 +2705,7 @@ pub fn perform(hwnd: HWND, action: Action) {
         Action::SpaceOpen(path) => {
             with(|st| {
                 st.space.stack.push(path.clone());
-                st.space.selected.clear();
+                st.space.clear_selection();
                 st.space.scroll = 0.0;
                 if !st.space.listings.contains_key(&path.clone().unwrap_or_default()) {
                     st.space_load(path);
@@ -2626,14 +2715,14 @@ pub fn perform(hwnd: HWND, action: Action) {
         Action::SpaceBack => {
             with(|st| {
                 st.space.stack.pop();
-                st.space.selected.clear();
+                st.space.clear_selection();
                 st.space.scroll = 0.0;
             });
         }
         Action::SpaceStartOver => {
             with(|st| {
                 st.space.stack.clear();
-                st.space.selected.clear();
+                st.space.clear_selection();
             });
         }
         Action::SpaceRefresh => {
@@ -2643,26 +2732,33 @@ pub fn perform(hwnd: HWND, action: Action) {
                 st.space_load(current);
             });
         }
-        Action::SpaceToggle(p) => {
+        Action::SpaceToggle(i, p, token) => {
             with(|st| {
-                if !st.space.selected.remove(&p) {
-                    st.space.selected.insert(p);
+                if !st.space.can_toggle() { return; }
+                let Some(row) = st.space.listing().and_then(|l| l.rows.get(i)) else { return };
+                if row.path != p || row.token.as_ref() != Some(&token) { return; }
+                let size = row.size;
+                if st.space.selected.get(&p) == Some(&token) {
+                    st.space.selected.remove(&p);
+                    st.space.selected_bytes = st.space.selected_bytes.saturating_sub(size);
+                } else {
+                    st.space.selected.insert(p, token);
+                    st.space.selected_bytes = st.space.selected_bytes.saturating_add(size);
                 }
             });
         }
         Action::SpaceRemove => {
-            let Some((n, size)) = with(|st| {
-                let k = st.space.stack.last().cloned().flatten().unwrap_or_default();
-                let size: f64 = st.space.listings.get(&k).and_then(|l| l["entries"].as_array()).into_iter().flatten()
-                    .filter(|e| e["path"].as_str().is_some_and(|p| st.space.selected.contains(p)))
-                    .filter_map(|e| e["size"].as_f64())
-                    .sum();
-                (st.space.selected.len(), size)
+            let Some(Some((confirmed, size))) = with(|st| {
+                (st.space.job.is_none() && st.space.remove_job.is_none() && !st.space.selected.is_empty())
+                    .then(|| (st.space.selected.clone(), st.space.selected_bytes as f64))
             }) else { return };
+            let n = confirmed.len();
             if confirm(hwnd, &format!("Move {n} items ({}) to the Recycle Bin?", bytes(Some(size)))) {
                 with(|st| {
-                    let paths: Vec<String> = st.space.selected.iter().cloned().collect();
-                    st.space.remove_job = Some(jobs::start(hwnd, json!({"op": "trash_paths", "paths": paths})));
+                    if st.space.remove_job.is_some() || st.space.job.is_some() || confirmed != st.space.selected { return; }
+                    let items: Vec<Value> = confirmed.iter()
+                        .map(|(path, token)| json!({"path": path, "trash_token": token})).collect();
+                    st.space.remove_job = Some(jobs::start(hwnd, json!({"op": "trash_paths", "items": items})));
                     st.update_timers();
                 });
             }
@@ -2952,7 +3048,7 @@ pub fn perform(hwnd: HWND, action: Action) {
             if confirm(hwnd, &format!("Run the cleanup of {n} items? What they remove cannot be put back.")) {
                 with(|st| {
                     let items: Vec<&String> = st.devtools.selected.iter().collect();
-                    st.devtools.job = Some(jobs::start_call(hwnd, json!({"op": "devtools_clean", "items": items})));
+                    st.devtools.job = Some(jobs::start_call(hwnd, json!({"op": "devtools_clean", "items": items, "docker_target": &st.devtools.listing["docker_target"]})));
                     st.devtools.cleaning = true;
                     st.devtools.outcome = Value::Null;
                     st.update_timers();
@@ -3132,36 +3228,6 @@ fn when(unix: u64) -> String {
         FileTimeToSystemTime(&local, &mut st);
     }
     format!("{:04}-{:02}-{:02} {:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
-}
-
-/// Area-proportional circles, largest first, each placed at the first free spot along an
-/// outward spiral, then scaled to fit `radius` (the same layout as the macOS map).
-fn pack(sizes: &[f64], radius: f32) -> Vec<(usize, f32, f32, f32)> {
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by(|&a, &b| sizes[b].total_cmp(&sizes[a]));
-    let max = sizes.iter().cloned().fold(1.0, f64::max);
-    let mut placed: Vec<(usize, f32, f32, f32)> = Vec::new();
-    for i in order {
-        let r = ((sizes[i] / max).sqrt() as f32).max(0.06);
-        let (mut angle, mut p) = (0.0f32, (0.0f32, 0.0f32));
-        while placed.iter().any(|&(_, x, y, pr)| ((x - p.0).powi(2) + (y - p.1).powi(2)).sqrt() < pr + r + 0.03) {
-            angle += 0.12;
-            let d = angle * 0.04;
-            p = (angle.cos() * d, angle.sin() * d);
-        }
-        placed.push((i, p.0, p.1, r));
-    }
-    if placed.is_empty() {
-        return placed;
-    }
-    let min_x = placed.iter().map(|b| b.1 - b.3).fold(f32::MAX, f32::min);
-    let max_x = placed.iter().map(|b| b.1 + b.3).fold(f32::MIN, f32::max);
-    let min_y = placed.iter().map(|b| b.2 - b.3).fold(f32::MAX, f32::min);
-    let max_y = placed.iter().map(|b| b.2 + b.3).fold(f32::MIN, f32::max);
-    let (mx, my) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
-    let extent = placed.iter().map(|b| ((b.1 - mx).powi(2) + (b.2 - my).powi(2)).sqrt() + b.3).fold(0.0, f32::max).max(1e-3);
-    let k = radius / extent;
-    placed.into_iter().map(|(i, x, y, r)| (i, (x - mx) * k, (y - my) * k, r * k)).collect()
 }
 
 /// In place of an empty list, as on macOS: the empty art over "Nothing found."; returns its height.

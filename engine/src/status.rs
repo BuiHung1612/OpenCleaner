@@ -748,7 +748,10 @@ mod platform {
     pub fn trash_size() -> Option<u64> {
         use std::sync::Mutex;
         static LAST: Mutex<Option<(std::time::SystemTime, Option<u64>)>> = Mutex::new(None);
-        let trash = std::path::Path::new(&std::env::var_os("HOME")?).join(".Trash");
+        let ctx = crate::context::Context::from_env().ok()?;
+        let trash = ctx.home.join(".Trash");
+        let policy = crate::guard::ScanExclusions::load(&ctx).ok()?;
+        if policy.overlaps_tree(&trash) { return None; }
         let changed = std::fs::metadata(&trash).and_then(|m| m.modified()).ok();
         if let (Some(t), Ok(last)) = (changed, LAST.lock())
             && let Some((when, size)) = *last

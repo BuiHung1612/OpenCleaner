@@ -341,25 +341,39 @@ struct PicksList: View {
 struct PicksOutcome: View {
     let outcome: JSON
     let error: String?
-    /// what was removed went to the Trash (and can be put back)
-    var trashed = false
+    let kind: PicksKind
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let error { Text(verbatim: error).foregroundStyle(Color.warn) }
             let removed = Int(outcome.removed.double ?? 0)
-            Text(trashed ? String(localized: "\(removed) items moved to the Trash, \(bytes(outcome.bytes.double ?? 0)) freed")
-                         : String(localized: "\(removed) items removed, \(bytes(outcome.bytes.double ?? 0)) freed"))
+            switch kind {
+            case .trash: Text("\(removed) items moved to the Trash (\(bytes(outcome.trashed_bytes.double ?? 0))).")
+            case .slim: Text("Intel code removed: \(bytes(outcome.slimmed_bytes.double ?? 0)). The originals were kept.")
+            case .delete: Text("\(removed) items removed, \(bytes(outcome.bytes.double ?? 0)) freed")
+            }
             if (outcome.skipped.double ?? 0) > 0 {
                 Text("\(Int(outcome.skipped.double ?? 0)) items left alone: in use or changed since the scan").foregroundStyle(.dim)
             }
             if (outcome.failed.double ?? 0) > 0 {
                 Text("\(Int(outcome.failed.double ?? 0)) items could not be removed").foregroundStyle(Color.warn)
                 if let first = outcome.first_failure.string {
-                    Text(verbatim: first).font(.app(12)).foregroundStyle(.dim).lineLimit(2)
+                    Text(verbatim: first).font(.app(12)).foregroundStyle(.dim).textSelection(.enabled)
+                }
+                if let area = MacPermissionArea(outcome.first_failure_permission) {
+                    MacPermissionButton(area: area)
                 }
             }
-            if trashed && removed > 0 { TrashNote().padding(.top, 6) }
+            if kind != .delete && removed > 0 {
+                if kind == .trash {
+                    Text("Moving to Trash does not free space until it is emptied.")
+                        .font(.app(13)).foregroundStyle(.dim)
+                }
+                let receipts = TrashReceipt.parse(outcome.undo)
+                TrashUndo(receipts)
+                    .id(receipts)
+                    .padding(.top, 6)
+            }
         }
         .font(.app(15, weight: .medium))
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -397,8 +411,8 @@ struct PicksPage: View {
                                title: tool.title, status: status)
                     switch model.phase {
                     case .finding: LoadingState(text: String(localized: "Looking…"))
-                    case .done: PicksOutcome(outcome: model.outcome, error: model.error, trashed: kind != .delete); Spacer()
-                    case .acting: RemovalProgress(progress: model.progress); PicksList(model: model)
+                    case .done: PicksOutcome(outcome: model.outcome, error: model.error, kind: kind); Spacer()
+                    case .acting: RemovalProgress(progress: model.progress, retained: kind != .delete); PicksList(model: model)
                     default: PicksList(model: model)
                     }
                 }
@@ -426,15 +440,15 @@ struct PicksPage: View {
     private var actionTitle: String {
         switch kind {
         case .trash: String(localized: "Move to Trash")
-        case .delete: String(localized: "Delete")
+        case .delete: String(localized: "Delete Permanently")
         case .slim: String(localized: "Slim")
         }
     }
 
     private var confirmText: String {
         switch kind {
-        case .trash: String(localized: "Move \(model.selected.count) items (\(bytes(model.selectedBytes))) to the Trash?")
-        case .delete: String(localized: "Delete \(model.selected.count) build folders (\(bytes(model.selectedBytes)))? They are rebuilt the next time you build.")
+        case .trash: String(localized: "Move \(model.selected.count) items (\(bytes(model.selectedBytes))) to the Trash? This does not free space yet.")
+        case .delete: String(localized: "Permanently delete \(model.selected.count) build folders? Estimated space freed: \(bytes(model.selectedBytes)). They are rebuilt the next time you build.")
         case .slim: String(localized: "Remove the Intel code from \(model.selected.count) apps (\(bytes(model.selectedBytes)))? Each app is checked first; the originals go to the Trash.")
         }
     }
@@ -446,7 +460,11 @@ struct PicksPage: View {
         case .review: model.items.isEmpty ? String(localized: "Nothing found.")
             : String(localized: "\(model.items.count) found, \(bytes(model.list.bytes.double ?? 0)). Nothing has been removed yet.")
         case .acting: String(localized: "Working…")
-        case .done: String(localized: "Done: \(bytes(model.outcome.bytes.double ?? 0)) freed")
+        case .done: switch kind {
+            case .trash: String(localized: "\(Int(model.outcome.removed.double ?? 0)) items moved to the Trash.")
+            case .slim: String(localized: "Slim Apps completed.")
+            case .delete: String(localized: "Done: \(bytes(model.outcome.bytes.double ?? 0)) freed")
+            }
         }
     }
 
@@ -573,9 +591,9 @@ struct UninstallerPage: View {
             switch picks.phase {
             case .idle: appList
             case .finding: LoadingState(text: String(localized: "Looking for what these apps left behind…"))
-            case .acting: RemovalProgress(progress: picks.progress); Spacer()
+            case .acting: RemovalProgress(progress: picks.progress, retained: true); Spacer()
             case .review: PicksList(model: picks)
-            case .done: PicksOutcome(outcome: picks.outcome, error: picks.error, trashed: true); Spacer()
+            case .done: PicksOutcome(outcome: picks.outcome, error: picks.error, kind: .trash); Spacer()
             }
             bar
         }
@@ -590,10 +608,10 @@ struct UninstallerPage: View {
             return true
         }
         .confirmationDialog(
-            String(localized: "Move \(picks.selected.count) items (\(bytes(picks.selectedBytes))) to the Trash?"),
+            String(localized: "Move \(picks.selected.count) items (\(bytes(picks.selectedBytes))) to the Trash? This does not free space yet."),
             isPresented: $confirming
         ) {
-            Button(String(localized: "Uninstall"), role: .destructive) { picks.act() }
+            Button(String(localized: "Move to Trash"), role: .destructive) { picks.act() }
         }
     }
 
@@ -603,7 +621,7 @@ struct UninstallerPage: View {
         case .finding: String(localized: "Looking for what these apps left behind…")
         case .review: String(localized: "Review what goes to the Trash. Nothing has been removed yet.")
         case .acting: String(localized: "Working…")
-        case .done: String(localized: "Done: \(bytes(picks.outcome.bytes.double ?? 0)) freed")
+        case .done: String(localized: "\(Int(picks.outcome.removed.double ?? 0)) items moved to the Trash.")
         }
     }
 
@@ -689,7 +707,7 @@ struct UninstallerPage: View {
                 if !model.chosen.isEmpty { BigButton(title: String(localized: "Review"), returnKey: true) { model.review() } }
             case .finding, .acting: BigButton(title: "", busy: true) {}
             case .review:
-                BigButton(title: String(localized: "Uninstall")) { confirming = true }
+                BigButton(title: String(localized: "Move to Trash")) { confirming = true }
                     .disabled(picks.selected.isEmpty)
                     .opacity(picks.selected.isEmpty ? 0.5 : 1)
             case .done: EmptyView()
