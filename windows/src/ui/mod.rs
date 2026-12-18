@@ -392,7 +392,7 @@ fn paint(hwnd: HWND) {
             }
         });
         EndPaint(hwnd, &ps);
-        if let Some(update) = access_update { accessibility::publish(update); }
+        if let Some(update) = access_update { accessibility::publish(hwnd, update); }
     }
 }
 
@@ -532,12 +532,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_GETOBJECT => accessibility::object(wparam, lparam)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENTERMENULOOP | WM_EXITMENULOOP | WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            accessibility::sync_focus(hwnd, msg);
+            result
+        }
         WM_ACTIVATE => {
             // low word: WA_INACTIVE (0) when another window takes the focus
             if wparam & 0xFFFF != 0 {
                 with(|st| st.on_activate());
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            accessibility::sync_focus(hwnd, msg);
+            result
         }
         accessibility::WM_ACCESS => {
             accessibility::dispatch(hwnd);

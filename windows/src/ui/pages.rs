@@ -842,6 +842,10 @@ impl State {
         Some(a)
     }
 
+    pub fn access_focus_update(&mut self, id: accesskit::NodeId) -> Option<accesskit::TreeUpdate> {
+        self.access_model.focus_target(id)
+    }
+
     /// Both native semantics and the pointer use exactly the visible portion of a control.
     fn capture(&mut self, r: R, a: Option<Action>, name: &str, kind: Kind, enabled: bool) {
         if !super::accessibility::active() { return; }

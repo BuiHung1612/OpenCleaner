@@ -61,6 +61,14 @@ impl<A: Eq + Hash + Clone> Model<A> {
         self.targets.get(&id).cloned()
     }
 
+    /// An explicit platform focus request is published immediately, independent of WM_PAINT.
+    /// Focus-only updates cannot change controls, nor focus a stale or disabled ID.
+    pub fn focus_target(&mut self, id: NodeId) -> Option<TreeUpdate> {
+        if self.focus == id || !self.targets.contains_key(&id) { return None; }
+        self.focus = id;
+        Some(TreeUpdate { nodes: Vec::new(), tree: None, tree_id: TreeId::ROOT, focus: id })
+    }
+
     /// Drop invisible/replaced targets; publish only changed nodes (no spinner-frame chatter).
     pub fn frame(&mut self, page: &str, items: Vec<Item<A>>, focus: Option<&A>, bounds: Rect) -> Option<TreeUpdate> {
         let first = self.nodes.is_empty();
@@ -111,7 +119,10 @@ impl<A: Eq + Hash + Clone> Model<A> {
                     node.add_action(Action::Click);
                     if let Kind::Disclosure(open) = item.kind { node.add_action(if open { Action::Collapse } else { Action::Expand }); }
                     node.add_action(Action::Focus);
-                    if focused == ROOT && Some(&a) == focus { focused = id; }
+                    // Some views show one action in two places (e.g. a Space Lens
+                    // row and one of its bubbles). Keep the precise UIA target
+                    // when later repaints still show that presentation.
+                    if Some(&a) == focus && (focused == ROOT || id == self.focus) { focused = id; }
                     self.targets.insert(id, a);
                 } else {
                     node.set_disabled();
@@ -172,6 +183,22 @@ mod tests {
         assert_eq!(m.target(new), None);
         assert!(m.frame("Junk", vec![item("Different path", false, false)], None, r()).is_none());
     }
+    #[test]
+    fn explicit_focus_delta_preserves_the_exact_control_across_repaint() {
+        let mut model = Model::default();
+        let items = || vec![item("List row", true, false), item("Matching bubble", true, false)];
+        let first = model.frame("Lens", items(), Some(&5), r()).unwrap();
+        let duplicate = first.nodes.iter().find(|(_, n)| n.label() == Some("Matching bubble")).unwrap().0;
+        assert_ne!(duplicate, first.focus);
+        let uia = model.focus_target(duplicate).unwrap();
+        assert_eq!(uia.focus, duplicate);
+        assert!(uia.nodes.is_empty() && uia.tree.is_none());
+        assert!(model.frame("Lens", items(), Some(&5), r()).is_none());
+        assert!(model.focus_target(duplicate).is_none());
+        model.frame("Lens", vec![item("List row", true, false)], Some(&5), r()).unwrap();
+        assert!(model.focus_target(duplicate).is_none());
+    }
+
     #[test]
     fn localized_controls_have_distinct_ids_and_real_roles() {
         let groups = [Group::Filter, Group::Settings, Group::FileSize, Group::IdleDays, Group::Schedule, Group::DiskLimit, Group::WatchLimit, Group::Interval];
