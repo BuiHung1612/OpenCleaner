@@ -299,6 +299,9 @@ struct ProcessReviewSheet: View {
             }
         }
         .padding(22).frame(minWidth: 540, idealWidth: 620, minHeight: 360, idealHeight: 475)
+        // The native sheet must not inherit the dashboard's white text and controls.
+        .foregroundStyle(Color(nsColor: .labelColor))
+        .tint(Color(nsColor: .controlAccentColor))
         .interactiveDismissDisabled(model.busy)
         .task { await model.refresh() }
         .alert(

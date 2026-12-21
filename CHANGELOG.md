@@ -2,6 +2,10 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.32
+
+- On macOS, the Dashboard’s Review dialog now uses readable system text and control colors. The Process Doctor title, app name and buttons no longer disappear against the light sheet.
+
 ## 0.3.31
 
 - On macOS, review a busy app from the Dashboard's CPU or Memory page. Process Doctor shows the matching app and its processes, distinguishes recent CPU activity from memory use, and explains why it recommends waiting or reviewing an app. Quitting remains an explicit choice, with protected processes excluded and process identity rechecked before acting.
