@@ -141,9 +141,9 @@ struct DevToolsPage: View {
         }
         .padding(.horizontal, Layout.side)
         .task { if model.listing.raw == nil { await model.load() } }
-        .confirmationDialog(String(localized: "Run the cleanup of \(model.selected.count) items? What they remove cannot be put back."),
-                            isPresented: $confirming) {
-            Button(String(localized: "Clean"), role: .destructive) { Task { await model.clean() } }
+        .cleanerConfirmation(String(localized: "Run the cleanup of \(model.selected.count) items? What they remove cannot be put back."),
+                             isPresented: $confirming, actionTitle: String(localized: "Clean")) {
+            Task { await model.clean() }
         }
     }
 

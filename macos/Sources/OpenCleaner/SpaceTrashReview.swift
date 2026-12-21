@@ -71,6 +71,8 @@ struct SpaceTrashReview: Identifiable {
     }
 }
 
+/// The selection has already been shown in Space Lens. Confirm the ready subset
+/// without repeating paths or changing which reviewed tokens can be moved.
 struct SpaceTrashReviewSheet: View {
     let review: SpaceTrashReview
     let current, checking: Bool
@@ -80,80 +82,44 @@ struct SpaceTrashReviewSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Review move to Trash").font(.title2.bold())
-            Text("Only ready items will be moved. Blocked items stay where they are.")
-                .foregroundStyle(.secondary)
-            Text("Moving to Trash does not free space until it is emptied.")
-                .font(.callout).foregroundStyle(.secondary)
-            Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    section(String(localized: "Ready to move: \(review.ready.count)"), rows: review.ready, measured: review.readyBytes)
-                    Divider().padding(.vertical, 6)
-                    section(String(localized: "Blocked: \(review.blocked.count)"), rows: review.blocked, measured: review.blockedBytes)
+            Text("Review move to Trash").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Text("Ready to move: \(review.ready.count)").font(.headline)
+            if !review.blocked.isEmpty {
+                Text("Blocked: \(review.blocked.count)").font(.headline)
+                Text("Only ready items will be moved. Blocked items stay where they are.")
+                    .foregroundStyle(.dim)
+                if let reason = review.blocked.first?.reason {
+                    Text(verbatim: tr(reason)).font(.callout).lineLimit(3)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                let permissions = Set(review.blocked.compactMap(\.permission))
+                ForEach(MacPermissionArea.allCases.filter { permissions.contains($0) }) { area in
+                    MacPermissionButton(area: area, native: true)
+                }
             }
+            Text("Moving to Trash does not free space until it is emptied.")
+                .font(.callout).foregroundStyle(.dim)
             if checking {
                 ProgressView().controlSize(.small).accessibilityLabel(Text("Check again"))
             } else if !current {
                 Text("The scan or selection changed. Close this review and check again.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.dim)
             }
-            Divider()
             HStack {
-                Button(String(localized: "Cancel"), action: cancel).keyboardShortcut(.cancelAction)
                 if !review.blocked.isEmpty {
                     Button(String(localized: "Check again"), action: recheck).disabled(checking)
                 }
                 Spacer()
+                Button(String(localized: "Cancel"), action: cancel).keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("space-trash-cancel")
                 Button(String(localized: "Move ready items to Trash (\(review.ready.count))"), role: .destructive, action: confirm)
                     .disabled(!current || review.ready.isEmpty)
+                    .accessibilityIdentifier("space-trash-confirm")
             }
+            .padding(.top, 4)
         }
         .padding(20)
-        .frame(width: 540, height: 430)
-    }
-
-    private static let measuredFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        formatter.includesActualByteCount = true
-        return formatter
-    }()
-
-    private func measuredSize(_ size: UInt64) -> String {
-        guard let signed = Int64(exactly: size), size >= 1_000 else {
-            return size == 1 ? String(localized: "1 byte") : String(localized: "\(size.formatted()) bytes")
-        }
-        return Self.measuredFormatter.string(fromByteCount: signed)
-    }
-
-    @ViewBuilder private func section(_ title: String, rows: [SpaceTrashReview.Row], measured: UInt64) -> some View {
-        HStack {
-            Text(verbatim: title).font(.headline).accessibilityAddTraits(.isHeader)
-            Spacer()
-            Text("Measured: \(measuredSize(measured))").font(.subheadline).monospacedDigit()
-        }
-        if rows.contains(where: { $0.entry.scanStatus == "partial" || $0.entry.denied }) {
-            Text("Some folders were only partly measured. Their size may be larger.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        ForEach(rows) { row in
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(verbatim: row.entry.name).font(.body.weight(.medium))
-                    Spacer()
-                    Text("\(row.measuredBytes.formatted()) bytes").font(.caption).monospacedDigit()
-                }
-                Text(verbatim: row.entry.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                if let reason = row.reason {
-                    Text(verbatim: tr(reason)).font(.callout).fixedSize(horizontal: false, vertical: true)
-                }
-                if let scope = row.permission { MacPermissionButton(area: scope) }
-            }
-            .padding(.vertical, 3)
-        }
+        .frame(width: 500)
+        .cleanerPopupSurface()
+        .presentationSizing(.fitted)
     }
 }

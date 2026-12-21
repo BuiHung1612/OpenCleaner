@@ -394,12 +394,9 @@ struct SelectAllButton: View {
         }
         .buttonStyle(.pill)
         .fixedSize()
-        .confirmationDialog(String(localized: "Select everything shown?"), isPresented: $asking) {
-            Button(String(localized: "Select All"), role: .destructive) { select() }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: {
-            Text("\(risky) of these were left unticked on purpose: they may hold settings, history, sign-ins or data an app still uses, or be something OpenCleaner does not recognize. Review them before you remove them. Items moved to the Trash can be put back; items deleted outright cannot.")
-        }
+        .cleanerConfirmation(String(localized: "Select everything shown?"),
+            detail: String(localized: "\(risky) of these were left unticked on purpose: they may hold settings, history, sign-ins or data an app still uses, or be something OpenCleaner does not recognize. Review them before you remove them. Items moved to the Trash can be put back; items deleted outright cannot."),
+            isPresented: $asking, actionTitle: String(localized: "Select All"), destructive: false, action: select)
     }
 }
 

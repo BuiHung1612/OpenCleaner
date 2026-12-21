@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here (`## X.Y.Z`).
 
+## 0.3.33
+
+- OpenCleaner’s macOS confirmations now match the current page’s theme, regardless of the system appearance. Text and controls remain readable in Project Junk, System Junk, Space Lens, Process Doctor, and other in-app dialogs.
+- Final removal confirmations are compact and summarize the selected items without repeating file paths. Cancel is still available and the existing selection and deletion checks remain in place.
+
 ## 0.3.32
 
 - On macOS, the Dashboard’s Review dialog now uses readable system text and control colors. The Process Doctor title, app name and buttons no longer disappear against the light sheet.

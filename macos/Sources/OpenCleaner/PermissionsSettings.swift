@@ -5,6 +5,7 @@ import UserNotifications
 /// button straight to the right pane of System Settings.
 struct PermissionsSettings: View {
     @State private var notifications: Bool?
+    var readNotifications: @MainActor () async -> Bool? = Self.systemNotificationStatus
 
     var body: some View {
         Form {
@@ -82,9 +83,11 @@ struct PermissionsSettings: View {
         }
     }
 
-    private func refresh() async {
+    private func refresh() async { notifications = await readNotifications() }
+
+    @MainActor private static func systemNotificationStatus() async -> Bool? {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        notifications = switch settings.authorizationStatus {
+        return switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral: true
         case .denied: false
         default: nil  // not asked yet: asked the first time something is reported
@@ -130,14 +133,18 @@ enum MacPermissionArea: String, CaseIterable, Identifiable {
 
 struct MacPermissionButton: View {
     let area: MacPermissionArea
+    var native = false
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if native { button.buttonStyle(.bordered) } else { button.buttonStyle(.pill) }
+    }
+
+    private var button: some View {
         Button(area.title) {
             // macOS, not OpenCleaner, presents and applies the authorization.
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(area.pane)") {
                 NSWorkspace.shared.open(url)
             }
         }
-        .buttonStyle(.pill)
     }
 }

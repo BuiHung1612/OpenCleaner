@@ -41,15 +41,11 @@ struct HogsPage: View {
         }
         .padding(.horizontal, Layout.side)
         .task { await refresh() }
-        .confirmationDialog(
-            String(localized: "Force quit \(forcing?.app.string ?? "")?"),
-            isPresented: Binding(get: { forcing != nil }, set: { if !$0 { forcing = nil } })
-        ) {
-            Button("Force Quit", role: .destructive) {
-                if let f = forcing { Task { await quit(f, force: true) } }
-            }
-        } message: {
-            Text("It stops at once. Anything it has not saved is lost.")
+        .cleanerConfirmation(String(localized: "Force quit \(forcing?.app.string ?? "")?"),
+            detail: String(localized: "It stops at once. Anything it has not saved is lost."),
+            isPresented: Binding(get: { forcing != nil }, set: { if !$0 { forcing = nil } }),
+            actionTitle: String(localized: "Force Quit")) {
+            if let f = forcing { Task { await quit(f, force: true) } }
         }
     }
 

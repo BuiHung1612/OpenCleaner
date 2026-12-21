@@ -256,7 +256,14 @@ struct ProcessReviewSheet: View {
                 Button("Refresh") { Task { await model.refresh() } }.disabled(model.busy)
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
             }
-            if let error = model.error { ErrorBanner(message: error) }
+            if let error = model.error {
+                Label {
+                    Text(verbatim: error).textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.dim)
+                }
+                .font(.app(13))
+            }
             if let feedback = model.feedback { Text(verbatim: feedback).font(.app(13)) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -299,22 +306,21 @@ struct ProcessReviewSheet: View {
             }
         }
         .padding(22).frame(minWidth: 540, idealWidth: 620, minHeight: 360, idealHeight: 475)
-        // The native sheet must not inherit the dashboard's white text and controls.
-        .foregroundStyle(Color(nsColor: .labelColor))
-        .tint(Color(nsColor: .controlAccentColor))
+        .cleanerPopupSurface()
         .interactiveDismissDisabled(model.busy)
         .task { await model.refresh() }
-        .alert(
-            confirmation?.force == true ? String(localized: "Force quit process?") : String(localized: "Quit?"),
-            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
-            presenting: confirmation
-        ) { action in
-            Button("Cancel", role: .cancel) {}
-            Button(action.force ? String(localized: "Force Quit") : String(localized: "Quit"), role: .destructive) {
-                Task { if await model.perform(action) { didQuit() } }
+        .sheet(isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
+            if let action = confirmation {
+                CleanerConfirmationSheet(
+                    title: action.force ? String(localized: "Force quit process?") : String(localized: "Quit?"),
+                    detail: String(localized: "\(action.process.name) (PID \(action.process.id.pid)). Save your work first. Unsaved changes could be lost."),
+                    actionTitle: action.force ? String(localized: "Force Quit") : String(localized: "Quit"),
+                    cancel: { confirmation = nil }
+                ) {
+                    confirmation = nil
+                    Task { if await model.perform(action) { didQuit() } }
+                }
             }
-        } message: { action in
-            Text("\(action.process.name) (PID \(action.process.id.pid)). Save your work first. Unsaved changes could be lost.")
         }
     }
 

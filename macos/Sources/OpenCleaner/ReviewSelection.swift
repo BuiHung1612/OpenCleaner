@@ -234,9 +234,8 @@ struct HiddenSelectionNotice: View {
     }
 }
 
-/// A bounded, keyboard-cancelable confirmation. A short system alert cannot display
-/// thousands of paths. Here even collapsed folders expose every actual partial target
-/// (and a wholly selected folder appears as that folder, not a guessed descendant list).
+/// Confirm an already reviewed selection. Keep exact targets bound to the
+/// approval in the caller; do not show a second list or make removal the default key action.
 struct RemovalReviewSheet: View {
     let title: String
     var detail: String?
@@ -247,27 +246,7 @@ struct RemovalReviewSheet: View {
     let confirm: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
-            if let detail { Text(verbatim: detail).font(.callout) }
-            Text("Paths to review: \(targets.count)").font(.headline).accessibilityAddTraits(.isHeader)
-            Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(targets.indices, id: \.self) { i in
-                        Text(verbatim: targets[i]).font(.callout).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !current { Text("The scan or selection changed. Close this review and check again.").foregroundStyle(.secondary) }
-            Divider()
-            HStack {
-                Button(String(localized: "Cancel"), action: cancel).keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(actionTitle, role: .destructive, action: confirm).disabled(!current || targets.isEmpty)
-            }
-        }
-        .padding(20).frame(minWidth: 430, idealWidth: 540, minHeight: 300, idealHeight: 420)
+        CleanerConfirmationSheet(title: title, detail: detail, actionTitle: actionTitle,
+                                 current: current, canConfirm: !targets.isEmpty, cancel: cancel, confirm: confirm)
     }
 }

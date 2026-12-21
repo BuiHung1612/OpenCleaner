@@ -441,7 +441,7 @@ struct PicksPage: View {
         if tool.id == "duplicates", approved.allCopies > 0 {
             return String(localized: "Groups with all copies selected: \(approved.allCopies). These groups are skipped to keep at least one copy.")
         }
-        if kind == .delete { return String(localized: "Deleted folders skip the Trash.") }
+        if kind == .delete { return String(localized: "Deleted items skip the Trash. This cannot be undone.") }
         return nil
     }
 
@@ -457,7 +457,7 @@ struct PicksPage: View {
         let count = approved.targets.count
         let size = bytes(approved.bytes)
         if kind == .delete && !approved.parts.isEmpty {
-            return String(localized: "Permanently delete the selected files or folders? Estimated space freed: \(size).")
+            return String(localized: "Permanently delete \(count) selected files or folders? Estimated space freed: \(size).")
         }
         return switch kind {
         case .trash: String(localized: "Move \(count) items (\(size)) to the Trash? This does not free space yet.")

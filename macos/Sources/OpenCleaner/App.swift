@@ -194,6 +194,7 @@ struct Welcome: View {
     static let key = "welcomed"
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Automation.menuBarKey) private var menuBar = true
+    var permissions = PermissionsSettings()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -206,7 +207,7 @@ struct Welcome: View {
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            PermissionsSettings()
+            permissions
             Toggle(String(localized: "Show in menu bar"), isOn: $menuBar).padding(.horizontal, 8)
             HStack {
                 Spacer()
@@ -216,6 +217,7 @@ struct Welcome: View {
         }
         .padding(24)
         .frame(width: 640)
+        .cleanerPopupSurface()
     }
 }
 
@@ -251,11 +253,8 @@ struct MainView: View {
         }
         .frame(minWidth: 980, minHeight: 640)
         .font(TextScale.shared.value == 1 ? nil : .app(13))  // text without its own size; nil keeps Default untouched
-        .background(Backdrop(colors: module.palette))
-        // light glass reads like frosted glass on the gradient; text is forced white on top
+        .cleanerGradientSurface(module.palette)
         .preferredColorScheme(.light)
-        .foregroundStyle(.white)
-        .tint(.white)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: module)
         .task { version = await Engine.ask(["op": "version"]).version.string }
         .task { await lens.refreshVolumes() }
@@ -451,6 +450,17 @@ struct GlassSwitch: ToggleStyle {
 }
 
 extension View {
+    /// White controls and labels belong to the gradient, never to a native sheet.
+    func cleanerGradientSurface(_ colors: [Color]) -> some View {
+        background(Backdrop(colors: colors))
+            .environment(\.popupPalette, colors)
+            .foregroundStyle(.white)
+            .tint(.white)
+    }
+
+    /// Pass the module palette to presentations, which otherwise get a native background.
+    func cleanerPopupSurface() -> some View { modifier(CleanerPopupSurface()) }
+
     /// Scroll areas and spinners sit on colored glass: ask for the light-on-dark style, not the default black one.
     /// Only for scroll views whose content has no glass of its own (it would turn dark too).
     /// Also keeps the scroller off the rounded corners of the panel it sits in.
