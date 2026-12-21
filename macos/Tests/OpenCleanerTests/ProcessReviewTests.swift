@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import OpenCleaner
 
@@ -113,4 +115,29 @@ private func report(_ rows: [JSON], cpu: Double, memory: Double, pressure: Strin
     #expect(await model.perform(.process(process, force: false)))
     #expect(model.before?.count == 1)
     #expect(model.after?.count == 0)
+}
+
+@MainActor
+@Test func processReviewTitleIsVisibleInTheDashboardSheet() throws {
+    let target = try #require(ProcessReviewTarget(row: browser, metric: .memory, grouped: true))
+    // The dashboard uses white text on its gradient; the native light sheet does not.
+    let content = ProcessReviewSheet(target: target, didQuit: {})
+        .frame(width: 620, height: 475)
+        .background(.white)
+        .foregroundStyle(.white)
+        .tint(.white)
+        .environment(\.colorScheme, .light)
+    let renderer = ImageRenderer(content: content)
+    let image = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+    // The heading and the target name occupy the left side of the header, away from controls.
+    var darkPixels = 0
+    for y in 20..<90 {
+        for x in 20..<260 {
+            if let color = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+               max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5 {
+                darkPixels += 1
+            }
+        }
+    }
+    #expect(darkPixels > 80, "Process Doctor heading and app name must be legible on the sheet")
 }
