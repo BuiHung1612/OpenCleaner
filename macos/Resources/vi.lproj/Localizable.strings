@@ -877,3 +877,7 @@
 "Swap use is high. Review apps using the most memory." = "Mức sử dụng bộ nhớ hoán đổi đang cao. Xem lại các ứng dụng dùng nhiều bộ nhớ nhất.";
 "Memory pressure is high. Review memory use, including %@." = "Áp lực bộ nhớ đang cao. Kiểm tra mức sử dụng bộ nhớ, gồm cả %@.";
 "Quit this app normally. Its process cannot be stopped here." = "Hãy thoát ứng dụng theo cách thông thường. Không thể dừng tiến trình của ứng dụng tại đây.";
+
+"Permanently delete %lld selected items? Estimated space freed: %@. This cannot be undone." = "Xóa vĩnh viễn %lld mục đã chọn? Ước tính giải phóng %@. Không thể hoàn tác.";
+"Permanently delete %lld selected files or folders? Estimated space freed: %@." = "Xóa vĩnh viễn %lld tệp hoặc thư mục đã chọn? Ước tính giải phóng %@.";
+"Deleted items skip the Trash. This cannot be undone." = "Các mục đã xóa không vào Thùng rác. Không thể hoàn tác.";

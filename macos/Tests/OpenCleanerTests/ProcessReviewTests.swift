@@ -120,7 +120,7 @@ private func report(_ rows: [JSON], cpu: Double, memory: Double, pressure: Strin
 @MainActor
 @Test func processReviewTitleIsVisibleInTheDashboardSheet() throws {
     let target = try #require(ProcessReviewTarget(row: browser, metric: .memory, grouped: true))
-    // The dashboard uses white text on its gradient; the native light sheet does not.
+    // The sheet has its own Dashboard-colored surface, even over a light system background.
     let content = ProcessReviewSheet(target: target, didQuit: {})
         .frame(width: 620, height: 475)
         .background(.white)
@@ -130,14 +130,16 @@ private func report(_ rows: [JSON], cpu: Double, memory: Double, pressure: Strin
     let renderer = ImageRenderer(content: content)
     let image = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
     // The heading and the target name occupy the left side of the header, away from controls.
-    var darkPixels = 0
+    let surface = try #require(image.colorAt(x: 8, y: 8)?.usingColorSpace(.deviceRGB))
+    #expect(surface.blueComponent > surface.redComponent && surface.blueComponent < 0.65)
+    var brightPixels = 0
     for y in 20..<90 {
         for x in 20..<260 {
             if let color = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-               max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5 {
-                darkPixels += 1
+               min(color.redComponent, color.greenComponent, color.blueComponent) > 0.78 {
+                brightPixels += 1
             }
         }
     }
-    #expect(darkPixels > 80, "Process Doctor heading and app name must be legible on the sheet")
+    #expect(brightPixels > 80, "Process Doctor heading and app name must be legible on the sheet")
 }

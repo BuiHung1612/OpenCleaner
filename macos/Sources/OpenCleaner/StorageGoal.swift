@@ -152,17 +152,35 @@ struct StorageGoalCard: View {
         .font(.app(13)).padding(20).glassPanel()
         .onDisappear { model.clear() }
         .sheet(item: $sheet, onDismiss: { model.clear() }) { route in
-            VStack(spacing: 6) {
-                HStack {
-                    Text("Storage goal · System Junk").font(.app(15, weight: .semibold))
-                    Spacer()
-                    Button(String(localized: "Close")) { sheet = nil }.disabled(route.model.phase == .cleaning)
-                }.padding(.horizontal, 22).padding(.top, 16)
-                JunkPage(tool: route.tool, model: route.model, goalOnly: true)
-            }
-            .frame(minWidth: 600, minHeight: 490)
-            .interactiveDismissDisabled(route.model.phase == .cleaning)
+            StorageGoalReviewSheet(tool: route.tool, model: route.model) { sheet = nil }
         }
+    }
+}
+
+/// This is the review page before a final confirmation. Nested confirmation
+/// inherits the System Junk palette, not the underlying Dashboard palette.
+struct StorageGoalReviewSheet: View {
+    let tool: Tool
+    let model: JunkModel
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Storage goal · System Junk").font(.app(15, weight: .semibold))
+                Spacer()
+                Button(String(localized: "Close"), action: close)
+                    .keyboardShortcut(.cancelAction).disabled(model.phase == .cleaning)
+            }
+            .padding(.horizontal, 22).padding(.vertical, 14)
+            JunkPage(tool: tool, model: model, goalOnly: true)
+                .cleanerGradientSurface(Module.tool(tool.id).palette)
+                .clipped()
+        }
+        .frame(minWidth: 600, minHeight: 490)
+        .environment(\.popupPalette, Module.tool(tool.id).palette)
+        .cleanerPopupSurface()
+        .interactiveDismissDisabled(model.phase == .cleaning)
     }
 }
 

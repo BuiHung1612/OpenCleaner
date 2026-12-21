@@ -53,15 +53,11 @@ struct StartupPage: View {
         }
         .padding(.horizontal, Layout.side)
         .task { await refresh() }
-        .confirmationDialog(
-            String(localized: "Turn off \(asking?.name.string ?? "")?"),
-            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } })
-        ) {
-            Button("Turn Off", role: .destructive) {
-                if let item = asking { Task { await turnOff(item) } }
-            }
-        } message: {
-            Text("It stops now and no longer starts at login. Its file goes to the Trash, so you can put it back.")
+        .cleanerConfirmation(String(localized: "Turn off \(asking?.name.string ?? "")?"),
+            detail: String(localized: "It stops now and no longer starts at login. Its file goes to the Trash, so you can put it back."),
+            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+            actionTitle: String(localized: "Turn Off")) {
+            if let item = asking { Task { await turnOff(item) } }
         }
     }
 

@@ -286,7 +286,7 @@ struct JunkPage: View {
         }
         .padding(.horizontal, Layout.side)
         .sheet(item: $pending) { approved in
-            RemovalReviewSheet(title: String(localized: "Permanently delete the selected junk? Estimated space freed: \(bytes(approved.bytes)). This cannot be undone."),
+            RemovalReviewSheet(title: String(localized: "Permanently delete \(approved.targets.count) selected items? Estimated space freed: \(bytes(approved.bytes)). This cannot be undone."),
                                detail: String(localized: "Cleaned items skip the Trash."),
                                targets: approved.targets, actionTitle: String(localized: "Delete Permanently"),
                                current: model.approval() == approved, cancel: { pending = nil },
